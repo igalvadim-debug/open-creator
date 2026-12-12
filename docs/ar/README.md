@@ -9,7 +9,7 @@
   مساحة عمل ذكاء اصطناعي مفتوحة المصدر وSkills للمبدعين
 </h1>
 
-<p>اجمع أدوات الإنشاء المرئية وSkills القابلة لإعادة الاستخدام وAgents لإنشاء النصوص والفيديو والصور والصوت والصور الرمزية والترجمة والتحرير، كل ذلك في مساحة عمل واحدة.</p>
+<p>اجمع أدوات الإنشاء المرئية وSkills القابلة لإعادة الاستخدام وAgents لإنشاء النصوص والفيديو والصور والصوت والترجمة والتحرير، كل ذلك في مساحة عمل واحدة.</p>
 
 <p><strong>كان OpenCreator يُعرف سابقًا باسم KrillinAI.</strong></p>
 
@@ -21,14 +21,35 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![Bilibili](https://img.shields.io/badge/dynamic/json?label=Bilibili&query=%24.data.follower&suffix=%E7%B2%89%E4%B8%9D&url=https%3A%2F%2Fapi.bilibili.com%2Fx%2Frelation%2Fstat%3Fvmid%3D242124650&logo=bilibili&color=00A1D6&labelColor=FE7398&logoColor=FFFFFF)](https://space.bilibili.com/242124650)
 [![AtomGit G-Star](https://img.shields.io/badge/AtomGit-G--Star-DA203E?style=flat)](https://atomgit.com/krillinai/OpenCreator)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fUNvbqDaw)
-[![مجموعة QQ](https://img.shields.io/badge/QQ%20群-754069680-green?logo=tencent-qq)](https://qm.qq.com/q/W4YC0PLMeA)
+[![X](https://img.shields.io/badge/X-Follow-000000?logo=x&logoColor=white)](https://x.com/KrillinAIJunxi)
 
-[الميزات](#أبرز-ميزات-المشروع) · [الأدوات](#أدوات-الإنشاء) · [Skills](#skills) · [أمثلة](#أمثلة) · [البدء](#البدء-السريع) · [Desktop](#desktop) · [الوثائق](#الوثائق) · [المجتمع](#المجتمع)
+[الميزات](#أبرز-ميزات-المشروع) · [الأدوات](#أدوات-الإنشاء) · [Skills](#skills) · [أمثلة](#أمثلة) · [البدء](#البدء-السريع) · [Desktop](#desktop) · [الوثائق](#الوثائق) · [المجتمع](#المجتمع) · [الرعاة](#الرعاة)
 
 </div>
 
 ![مساحة عمل Agent في OpenCreator](../images/opencreator-home-en.png)
+
+## الرعاة
+
+> مواضع إعلانية مدفوعة. Metaso وSwiftproxy راعيان مدفوعان لـ OpenCreator.
+
+### واجهة برمجة تطبيقات توليد الفيديو MiniMax H3 — Metaso
+
+<a href="https://metaso.cn/minimax-h3/?s=opcre" target="_blank">
+  <img src="../images/sponsors/metaso-logo.png" alt="Metaso — MiniMax H3" width="280" />
+</a>
+
+**[واجهة برمجة تطبيقات توليد الفيديو MiniMax H3 من Metaso](https://metaso.cn/minimax-h3/?s=opcre)** — خدمة عالية الأداء لتوليد الفيديو بسعر يبدأ من **¥0.01/ثانية لدقة 768P** و**¥0.016/ثانية لدقة 1080P**، مدعومة بـ 8,000 وحدة GPU. تتيح إنتاج فيديوهات تصل مدتها إلى 30 ثانية مباشرةً، مع توافق مع بروتوكول OpenAI API ودعم ComfyUI، بتكلفة أقل من النشر المحلي. [سجّل عبر الرابط الخاص](https://metaso.cn/minimax-h3/?s=opcre) للاستفادة من رصيد مجاني وخصومات حصرية.
+
+---
+
+### Swiftproxy
+
+<a href="https://www.swiftproxy.net/?ref=opencreator" target="_blank">
+  <img src="../images/sponsors/swiftproxy-banner.png" alt="Swiftproxy" width="640" />
+</a>
+
+**[Swiftproxy](https://www.swiftproxy.net/?ref=opencreator)** توفّر وكلاء سكنيين متغيرين وثابتين في أكثر من 220 منطقة، مساعدةً المبدعين على الوصول إلى المحتوى العالمي وتنزيل الوسائط وإدارة سير العمل عبر الإنترنت حسب المنطقة. استمتع باستهداف جغرافي مرن وحركة مرور لا تنتهي صلاحيتها واختبار مجاني.
 
 ## نظرة عامة على المشروع
 
@@ -36,7 +57,7 @@
 
 يقدّم OpenCreator طريقتين مترابطتين للعمل:
 
-- **مساحة عمل المحتوى**: استخدم الأدوات المرئية وقوالب الإنشاء لترجمة الفيديو وتنزيله وإنشاء الصور المصغرة وتوليد الصور وغير ذلك من المهام الإبداعية.
+- **مساحة عمل المحتوى**: استخدم الأدوات المرئية وقوالب الإنشاء لترجمة الفيديو وتنزيله وتوليد الصور وغير ذلك من المهام الإبداعية.
 - **محادثة Agent**: ابدأ مهام الإبداع أو التطوير ووجّهها باللغة الطبيعية، ونظّم المحادثات حسب المشروع، وأبقِ Runs قيد العمل في الخلفية، وأدر الموافقات والمرفقات والملفات وSkills وMCP والجداول الزمنية والإشعارات والذاكرة والتشخيصات من مكان واحد.
 
 يمثل Web تطبيق الواجهة الأمامية الوحيد. يحمّل Desktop بناء Web نفسه ولا يضيف سوى الإمكانات التي تتطلب نظام التشغيل، مثل اختيار المجلدات ودورة حياة النوافذ وسلوك علبة النظام والإشعارات الأصلية. وعند استخدام البيانات نفسها وأبعاد عرض المحتوى نفسها، تشترك المنصتان في الواجهة العامة وسلوك Runtime ذاتهما.
@@ -65,17 +86,27 @@
 
 - 🔐 **الأمان المحلي**: احتفظ بالبيانات والمرفقات والسجلات محليًا بشكل افتراضي، مع الموافقات والتشخيصات المنقحة لإخفاء المعلومات الحساسة.
 
+- 🌐 **واجهة متعددة اللغات**: يدعم Web وDesktop عددًا قدره 43 لغة، مع اكتشاف لغة النظام والاختيار اليدوي وتخطيط من اليمين إلى اليسار للعربية والفارسية والأردية والعبرية.
+
 ## أدوات الإنشاء
 
-يتضمن الإصدار الحالي ست أدوات إنشاء. تعتمد النماذج والخدمات المتاحة على بيئة Codex المحلية وإعدادات خدمات الذكاء الاصطناعي.
+تعتمد النماذج والخدمات المتاحة على بيئة Codex المحلية وإعدادات خدمات الذكاء الاصطناعي.
 
-افتح Dashboard لترجمة الفيديو أو تنزيله، أو إنشاء الصور المصغرة والصور، أو إنتاج تعليق صوتي بالدبلجة الذكية، أو توليد فيديو باستخدام Seedance.
+افتح Dashboard لترجمة الفيديو أو تنزيله، أو توليد الصور، أو إنتاج تعليق صوتي بText to Speech، أو توليد فيديو باستخدام Seedance.
 
 ![لوحة أدوات الإنشاء في OpenCreator](../images/product/opencreator-dashboard-en.png)
 
 > تُضاف أدوات إنشاء جديدة باستمرار.
 
-**تدعم ترجمة الفيديو 101 لغة مستهدفة.**
+**توفر ترجمة الفيديو 123 لغة مصدر و124 خيار إخراج، بما في ذلك البينيين.** ابحث بالاسم الأصلي أو الإنجليزي أو الصيني أو رمز اللغة. تعتمد تغطية التعرف على الكلام وتوليد الصوت على الخدمة والنموذج المحددين.
+
+- **ترجمة ملفات الترجمة فقط**: استورد ملف SRT وعاينه ثم ترجمه دون فيديو مصدر أو دبلجة أو تصيير فيديو.
+
+- **تحرير متقدم للترجمة**: استخدم محررًا غامرًا مع موجة صوتية وخط زمني متزامنين مع التشغيل لضبط التوقيت وتقسيم المقاطع ودمجها والبحث عن النص واستبداله. عاين الأنماط على الفيديو، واضبط اللغة والصوت والإخراج، ثم أنشئ إصدارًا جديدًا مع الاحتفاظ بالنتائج السابقة.
+
+- **إنشاء في صفحة واحدة**: اضبط توليد الصور والفيديو وText to Speech في صفحة واحدة، مع اختيار النموذج ومعاينة الصور المرجعية وخيارات الصور الخاصة بكل نموذج ومكتبة أصوات قابلة للبحث.
+
+- **إخراج متعدد اللغات وتقدم مفصل**: تحسن الخطوط البديلة المضمنة عرض الكتابات المعقدة والترجمات من اليمين إلى اليسار. تابع تقدم التفريغ والترجمة والدبلجة والتصيير مع عدد العناصر المكتملة والإجمالي عند توفره.
 
 <table width="100%">
 <thead>
@@ -87,17 +118,13 @@
 </thead>
 <tbody>
 <tr><td valign="top">ترجمة الفيديو</td><td valign="top">✅ متاح</td><td>استورد مقاطع فيديو محلية أو عامة؛ وحوّل الكلام إلى نص باستخدام خدمات Whisper السحابية أو المحلية؛ واستخدم سياق LLM لتقسيم الترجمات ومحاذاتها ومعالجة المصطلحات والترجمة؛ واضبط الترجمات ثنائية اللغة أو الدبلجة أو عينة صوت مخصصة وأنماط الترجمة والتنسيق الأفقي أو العمودي، ثم صدّر SRT أو الصوت أو الفيديو</td></tr>
-<tr><td valign="top">تنزيل الفيديو</td><td valign="top">✅ متاح</td><td>حلّل مقاطع الفيديو العامة الفردية من YouTube وBilibili وX وTikTok وInstagram وDouyin وFacebook وXiaohongshu وPinterest وReddit، وقارن التنسيقات المتاحة ونزّل الفيديو أو الصوت. قد تتطلب بعض المنصات ملفات تعريف الارتباط</td></tr>
-<tr><td valign="top">إنشاء الصور المصغرة</td><td valign="top">✅ متاح</td><td>ادمج موضوعًا ورابط فيديو وصورة مرجعية اختيارية لإنشاء عدة خيارات من الصور المصغرة للمحتوى ومقارنتها</td></tr>
-<tr><td valign="top">توليد الصور</td><td valign="top">✅ متاح</td><td>أنشئ صورًا باستخدام GPT Image انطلاقًا من prompt وصورة مرجعية اختيارية، واضبط نسبة العرض إلى الارتفاع وعدد النتائج، ثم عاين كل صورة ونزّلها</td></tr>
-<tr><td valign="top">كتابة المقالات</td><td valign="top">✅ متاح</td><td>حوّل موضوعًا أو روابط أو فيديوهات أو مستندات إلى أفكار ومخطط ومقال قابل للتحرير؛ أضف صورًا وصدّر بصيغ Markdown أو HTML أو PDF.</td></tr>
+<tr><td valign="top">تنزيل الفيديو</td><td valign="top">✅ متاح</td><td>حلّل مقاطع الفيديو العامة الفردية من YouTube وBilibili وX وTikTok وInstagram وDouyin وFacebook وXiaohongshu وPinterest وReddit، وقارن التنسيقات المتاحة ونزّل الفيديو أو الصوت. قد تتطلب بعض المنصات ملفات تعريف الارتباط. عندما توفر المنصة ترجمات، اعرض القائمة ونزّل SRT؛ تظهر الإنجليزية أولًا ثم لغة الواجهة عند توفرها.</td></tr>
+<tr><td valign="top">توليد الصور</td><td valign="top">✅ متاح</td><td>أنشئ صورًا باستخدام GPT Image / Seedream / Kling Image / Gemini انطلاقًا من prompt وصورة مرجعية اختيارية، واضبط نسبة العرض إلى الارتفاع وعدد النتائج، ثم عاين كل صورة ونزّلها</td></tr>
 <tr><td valign="top">منشورات Xiaohongshu</td><td valign="top">✅ متاح</td><td>أنشئ منشورًا من موضوع أو مصدر مع ضبط الجمهور ونوع المنشور وطوله، ثم انسخ النتيجة أو نزّلها.</td></tr>
 <tr><td valign="top">نص فيديو قصير</td><td valign="top">✅ متاح</td><td>أنشئ نصًا مقسمًا جاهزًا للتصوير من موضوع أو مادة مصدر، مناسبًا للجمهور والمنصة والمدة والنبرة؛ عدّله أو صدّره.</td></tr>
 <tr><td valign="top">رسوم شخصيات العصا المتحركة</td><td valign="top">✅ متاح</td><td>حوّل النص أو محتوى YouTube إلى سرد وصوت ولوحات قصصية بشخصيات متسقة وترجمات ورسوم متحركة قابلة للتنزيل.</td></tr>
-<tr><td valign="top">المقاطع التلقائية</td><td valign="top">قيد التطوير</td><td>حلّل مقاطع الفيديو الطويلة وحدد أبرز اللحظات وحوّل المقاطع المختارة إلى مقاطع قصيرة قابلة لإعادة الاستخدام</td></tr>
-<tr><td valign="top">الدبلجة الذكية</td><td valign="top">✅ متاح</td><td>حوّل النصوص إلى تعليق صوتي مع اختيار الصوت وضبط الإيقاع والعاطفة</td></tr>
-<tr><td valign="top">توليد الفيديو</td><td valign="top">✅ متاح</td><td>أنشئ فيديو باستخدام Seedance من الأوامر النصية والصور المرجعية، ثم عاين كل إصدار وأعد إنشاءه ونزّله</td></tr>
-<tr><td valign="top">الصورة الرمزية الرقمية</td><td valign="top">قيد التطوير</td><td>ادمج النص والصوت وعرض الصورة الرمزية لإنتاج فيديوهات ناطقة</td></tr>
+<tr><td valign="top">Text to Speech</td><td valign="top">✅ متاح</td><td>حوّل النصوص إلى تعليق صوتي مع اختيار الصوت وضبط الإيقاع والعاطفة</td></tr>
+<tr><td valign="top">توليد الفيديو</td><td valign="top">✅ متاح</td><td>أنشئ فيديو باستخدام Seedance / Kling / Veo من الأوامر النصية والصور المرجعية، ثم عاين كل إصدار وأعد إنشاءه ونزّله</td></tr>
 </tbody>
 </table>
 
@@ -252,6 +279,12 @@ https://github.com/user-attachments/assets/c2c7b528-0ef8-4ba9-b8ac-f9f92f6d4e71
 
 > أُنتجت أمثلة الفيديو هذه وصورة محاذاة الترجمات عندما كان OpenCreator لا يزال يستخدم اسم KrillinAI.
 
+#### محرر الترجمات
+
+يتيح محرر الترجمات المدمج تحرير النص الأصلي والمترجم جنبًا إلى جنب، ومعاينة الفيديو بشكل متزامن، واستخدام الموجة الصوتية والخط الزمني المرتبطين بالتشغيل، وتخصيص أنماط الترجمات.
+
+![OpenCreator subtitle editor](../images/examples/video-translation-subtitle-editor-en.png)
+
 ### تنزيل الفيديو
 
 حلّل روابط الفيديو العامة من 10 منصات مدعومة، وقارن التنسيقات المتاحة، ثم نزّل الفيديو أو الصوت مباشرةً إلى المشروع.
@@ -275,23 +308,13 @@ https://github.com/user-attachments/assets/c2c7b528-0ef8-4ba9-b8ac-f9f92f6d4e71
 
 يعتمد توفر التنزيل على الفيديو والمنطقة؛ وقد تتطلب بعض المصادر ملفات تعريف الارتباط الخاصة بالمنصة. لا يستورد OpenCreator ملفات تعريف الارتباط من المتصفح تلقائيًا.
 
-![اختيار تنسيق تنزيل الفيديو في OpenCreator](../images/examples/video-downloader-formats-en.png)
+![اختيار تنسيق تنزيل الفيديو في OpenCreator](../images/examples/video-downloader-formats-and-subtitles-en.png)
 
 ### إنشاء الفيديو
 
 أنشئ فيديو بالذكاء الاصطناعي من مطالبة نصية أو صورة مرجعية باستخدام Seedance. اضبط النموذج ونسبة العرض إلى الارتفاع والدقة والمدة، ثم عاين كل إصدار أو أعد إنشاءه أو نزّله من مساحة عمل المشروع.
 
 ![إنشاء فيديو في OpenCreator باستخدام Seedance](../images/examples/video-generation-seedance-en.png)
-
-### رسوم شخصيات العصا المتحركة
-
-طوّر OpenCreator هذه المجموعة الأصلية من الشخصيات بالتعاون مع الفنان [Harbor Hsia](https://www.behance.net/xiaheyuan1)، مبتكر [Stickman على Behance](https://www.behance.net/gallery/254715463/Stickman). تحافظ الشخصيات المدمجة على هويتها طوال إنتاج الرسوم المتحركة.
-
-![شخصيات العصا في OpenCreator التي طُورت بالتعاون مع فنانين](../images/examples/stick-figure-characters.webp)
-
-حوّل النص أو محتوى YouTube إلى رسوم متحركة عبر مراجعة النص والسرد وضبط التوقيت واللوحات القصصية والترجمات والتصيير وتنزيل الفيديو.
-
-![إطار نموذجي لرسوم شخصيات العصا المتحركة في OpenCreator](../images/examples/stick-figure-animation-frame.jpg)
 
 ## البدء السريع
 
@@ -558,7 +581,7 @@ pnpm --filter @opencreator/daemon test -- test/smoke/real-codex-smoke.test.ts
 
 ## المجتمع
 
-<p>منح مستخدمو GitHub من <strong>100 دولة ومنطقة على الأقل</strong> مشروع OpenCreator نجمة.</p>
+<p>منح مستخدمو GitHub من <strong>109 دولة ومنطقة على الأقل</strong> مشروع OpenCreator نجمة.</p>
 
 <img src="../images/star-coverage-map.svg" alt="خريطة عالمية تُبرز بلدان ومناطق مستخدمي GitHub الذين منحوا OpenCreator نجمة" width="760" />
 
@@ -569,7 +592,6 @@ pnpm --filter @opencreator/daemon test -- test/smoke/real-codex-smoke.test.ts
 <table border="1" cellpadding="12">
   <tr>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/wulien.svg" width="64" height="64" alt="wulien avatar" /><br /><a href="https://github.com/wulien">wulien</a><br />الشفرة وإصلاح الأخطاء</td>
-    <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/dle-kb.svg" width="64" height="64" alt="DLe-kb avatar" /><br /><a href="https://github.com/DLe-kb">DLe-kb</a><br />قوالب الإنشاء</td>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/xiaheyuan.svg" width="64" height="64" alt="xiaheyuan avatar" /><br /><a href="https://github.com/xiaheyuan">xiaheyuan</a><br />التصميم والأصول</td>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/krillinai.svg" width="64" height="64" alt="krillinai avatar" /><br /><a href="https://github.com/krillinai">krillinai</a><br />Skills والوثائق</td>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/hbxugang.svg" width="64" height="64" alt="hbxugang avatar" /><br /><a href="https://github.com/hbxugang">hbxugang</a><br />النشر المؤسسي</td>

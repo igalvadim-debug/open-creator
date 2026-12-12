@@ -21,10 +21,9 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![Bilibili](https://img.shields.io/badge/dynamic/json?label=Bilibili&query=%24.data.follower&suffix=%E7%B2%89%E4%B8%9D&url=https%3A%2F%2Fapi.bilibili.com%2Fx%2Frelation%2Fstat%3Fvmid%3D242124650&logo=bilibili&color=00A1D6&labelColor=FE7398&logoColor=FFFFFF)](https://space.bilibili.com/242124650)
 [![AtomGit G-Star](https://img.shields.io/badge/AtomGit-G--Star-DA203E?style=flat)](https://atomgit.com/krillinai/OpenCreator)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fUNvbqDaw)
-[![QQ গ্রুপ](https://img.shields.io/badge/QQ%20群-754069680-green?logo=tencent-qq)](https://qm.qq.com/q/W4YC0PLMeA)
+[![X](https://img.shields.io/badge/X-Follow-000000?logo=x&logoColor=white)](https://x.com/KrillinAIJunxi)
 
-[বিশেষত্ব](#project-highlights) · [নির্মাণ টুল](#creator-tools) · [Skills](#skills) · [উদাহরণ](#examples) · [শুরু করুন](#quick-start) · [Desktop](#desktop) · [নথি](#documentation) · [কমিউনিটি](#community)
+[বিশেষত্ব](#project-highlights) · [নির্মাণ টুল](#creator-tools) · [Skills](#skills) · [উদাহরণ](#examples) · [শুরু করুন](#quick-start) · [Desktop](#desktop) · [নথি](#documentation) · [কমিউনিটি](#community) · [স্পনসর](#স্পনসর)
 
 </div>
 
@@ -32,13 +31,35 @@
 
 <a id="project-overview"></a>
 
+## স্পনসর
+
+> স্পনসরড প্লেসমেন্ট। Metaso এবং Swiftproxy হলো OpenCreator-এর পেইড স্পনসর।
+
+### MiniMax H3 ভিডিও জেনারেশন API — Metaso
+
+<a href="https://metaso.cn/minimax-h3/?s=opcre" target="_blank">
+  <img src="../images/sponsors/metaso-logo.png" alt="Metaso — MiniMax H3" width="280" />
+</a>
+
+**[Metaso-র MiniMax H3 ভিডিও জেনারেশন API](https://metaso.cn/minimax-h3/?s=opcre)** — 8,000টি GPU দ্বারা চালিত উচ্চ-পারফরম্যান্স ভিডিও জেনারেশন সার্ভিস: **768P-এর জন্য ¥0.01/সেকেন্ড** এবং **1080P-এর জন্য ¥0.016/সেকেন্ড** থেকে শুরু। OpenAI-সম্পর্কিত API এবং ComfyUI সমর্থনসহ সরাসরি 30 সেকেন্ড পর্যন্ত ভিডিও তৈরি করুন—লোকাল ডিপ্লয়মেন্টের চেয়েও সাশ্রয়ী। [এক্সক্লুসিভ লিংক দিয়ে রেজিস্টার করুন](https://metaso.cn/minimax-h3/?s=opcre) এবং বোনাস ক্রেডিট ও এক্সক্লুসিভ ছাড় উপভোগ করুন।
+
+---
+
+### Swiftproxy
+
+<a href="https://www.swiftproxy.net/?ref=opencreator" target="_blank">
+  <img src="../images/sponsors/swiftproxy-banner.png" alt="Swiftproxy" width="640" />
+</a>
+
+**[Swiftproxy](https://www.swiftproxy.net/?ref=opencreator)** 220-এর বেশি লোকেশনে রোটেটিং ও স্ট্যাটিক রেসিডেনশিয়াল প্রক্সি সরবরাহ করে, যা ক্রিয়েটরদের গ্লোবাল কনটেন্ট অ্যাক্সেস, মিডিয়া ডাউনলোড ও অঞ্চল-নির্দিষ্ট অনলাইন ওয়ার্কফ্লো পরিচালনায় সহায়তা করে। নমনীয় জিও-টার্গেটিং, মেয়াদ না ফুরিয়ে যাওয়া ট্রাফিক এবং ফ্রি টেস্টিং উপভোগ করুন।
+
 ## প্রকল্প পরিচিতি
 
 OpenCreator তাঁদের জন্য, যাঁরা ব্যক্তিগতভাবে বা দলগতভাবে সৃজনশীল ও উন্নয়নমূলক কাজ নিজের কম্পিউটারে চালাতে চান। Agent লুপ নতুন করে না বানিয়ে এটি Codex CLI-কে নির্বাহ ইঞ্জিন হিসেবে ব্যবহার করে, সঙ্গে স্থিতিশীল স্থানীয় Runtime, ভিজ্যুয়াল কর্মক্ষেত্র এবং Desktop হোস্ট যোগ করে।
 
 OpenCreator-এ কাজ করার দুটি সংযুক্ত পদ্ধতি আছে:
 
-- **কনটেন্ট কর্মক্ষেত্র**: ভিজ্যুয়াল টুল ও টেমপ্লেট দিয়ে ভিডিও অনুবাদ ও ডাউনলোড, ছবি ও ভিডিও তৈরি, ভয়েসওভার, নিবন্ধ ও সামাজিক পোস্ট, ছোট ভিডিওর স্ক্রিপ্ট এবং স্টিক-ফিগার অ্যানিমেশন তৈরি করুন।
+- **কনটেন্ট কর্মক্ষেত্র**: ভিজ্যুয়াল টুল ও টেমপ্লেট দিয়ে ভিডিও অনুবাদ ও ডাউনলোড, ছবি ও ভিডিও তৈরি, ভয়েসওভার, সামাজিক পোস্ট, ছোট ভিডিওর স্ক্রিপ্ট এবং স্টিক-ফিগার অ্যানিমেশন তৈরি করুন।
 - **Agent কথোপকথন**: স্বাভাবিক ভাষায় সৃজনশীল বা উন্নয়ন কাজ শুরু ও পরিচালনা করুন; প্রকল্প অনুযায়ী আলোচনা সাজান, Run পটভূমিতে চালান এবং অনুমোদন, সংযুক্তি, ফাইল, Skills, MCP, সময়সূচি, বিজ্ঞপ্তি, মেমরি ও ডায়াগনস্টিক এক জায়গায় সামলান।
 
 Web-ই একমাত্র ফ্রন্টএন্ড। Desktop একই Web বিল্ড লোড করে, সঙ্গে ফোল্ডার নির্বাচন, উইন্ডোর জীবনচক্র, সিস্টেম ট্রে ও নেটিভ বিজ্ঞপ্তির মতো OS-নির্ভর সুবিধা যোগ করে। একই ডেটা ও কনটেন্ট ভিউপোর্টে দুই প্ল্যাটফর্মের সাধারণ UI ও Runtime আচরণ এক থাকে।
@@ -69,21 +90,29 @@ Web-ই একমাত্র ফ্রন্টএন্ড। Desktop এক�
 
 - 🔐 **স্থানীয় নিরাপত্তা**: ডেটা, সংযুক্তি ও লগ ডিফল্টভাবে স্থানীয় থাকে; অনুমোদন এবং সংবেদনশীল তথ্য বাদ দেওয়া ডায়াগনস্টিক আছে।
 
-- 🌐 **ইন্টারফেসের ভাষা**: Web ও Desktop-এ সরলীকৃত চীনা, ইংরেজি বা সুইডিশ ব্যবহার করুন; সিস্টেমের ভাষা শনাক্ত হয়, নিজেও বেছে নিতে পারেন।
+- 🌐 **বহুভাষিক ইন্টারফেস**: Web ও Desktop-এ 43টি ভাষা, সিস্টেমের ভাষা শনাক্তকরণ, নিজে ভাষা নির্বাচন এবং আরবি, ফারসি, উর্দু ও হিব্রুর জন্য ডান থেকে বাম বিন্যাস রয়েছে।
 
 <a id="creator-tools"></a>
 
 ## নির্মাতাদের টুল
 
-বর্তমান রিলিজে দশটি নির্মাণ টুল আছে। মডেল ও পরিষেবার প্রাপ্যতা স্থানীয় Codex পরিবেশ এবং AI পরিষেবার সেটিংসের ওপর নির্ভর করে।
+মডেল ও পরিষেবার প্রাপ্যতা স্থানীয় Codex পরিবেশ এবং AI পরিষেবার সেটিংসের ওপর নির্ভর করে।
 
-Dashboard-এ নিবন্ধ, Xiaohongshu পোস্ট বা ছোট ভিডিওর স্ক্রিপ্ট লিখুন; স্টিক-ফিগার অ্যানিমেশন তৈরি করুন; ভিডিও অনুবাদ বা ডাউনলোড করুন; থাম্বনেইল, ছবি বা ভিডিও তৈরি করুন; Smart Dubbing দিয়ে ভয়েসওভার বানান।
+Dashboard-এ Xiaohongshu পোস্ট বা ছোট ভিডিওর স্ক্রিপ্ট লিখুন; স্টিক-ফিগার অ্যানিমেশন তৈরি করুন; ভিডিও অনুবাদ বা ডাউনলোড করুন; ছবি বা ভিডিও তৈরি করুন; Text to Speech দিয়ে ভয়েসওভার বানান।
 
 ![OpenCreator নির্মাণ Dashboard](../images/product/opencreator-dashboard-en.png)
 
 > নতুন নির্মাণ টুল নিয়মিত যোগ হচ্ছে।
 
-**ভিডিও অনুবাদে ১৪টি উৎস ভাষা ও ১০১টি লক্ষ্য ভাষা আছে।** উৎস ভাষা: সরলীকৃত চীনা, ইংরেজি, স্প্যানিশ, ফরাসি, ইতালীয়, ব্রাজিলীয় পর্তুগিজ, ইন্দোনেশীয়, থাই, জাপানি, কোরীয়, জার্মান, তুর্কি, রুশ ও মালয়।
+**ভিডিও অনুবাদে 123টি উৎস ভাষা এবং পিনইন আউটপুটসহ 124টি লক্ষ্য বিকল্প রয়েছে।** স্থানীয় নাম, ইংরেজি নাম, চীনা নাম বা ভাষা কোড দিয়ে খুঁজুন। বাক্ শনাক্তকরণ ও সংশ্লেষণের ভাষা সমর্থন নির্বাচিত পরিষেবা ও মডেলের ওপর নির্ভর করে।
+
+- **শুধু সাবটাইটেল অনুবাদ**: SRT আমদানি করে সঙ্গে সঙ্গে প্রিভিউ দেখুন ও অনুবাদ করুন; মূল ভিডিও, ডাবিং বা ভিডিও রেন্ডারিং প্রয়োজন নেই।
+
+- **উন্নত সাবটাইটেল সম্পাদনা**: প্লেব্যাকের সঙ্গে যুক্ত ওয়েভফর্ম ও টাইমলাইনসহ পূর্ণপর্দার সম্পাদক দিয়ে সময় বদলান, সাবটাইটেল ভাগ বা যুক্ত করুন এবং টেক্সট খুঁজে প্রতিস্থাপন করুন। ভিডিওতে শৈলী দেখুন, ভাষা, কণ্ঠ ও আউটপুট ঠিক করে আগের ফলাফল রেখে নতুন সংস্করণ তৈরি করুন।
+
+- **এক পৃষ্ঠায় তৈরি**: ছবি, ভিডিও ও Text to Speech-এর সেটিং এক পৃষ্ঠায় করুন। মডেল নির্বাচন, রেফারেন্স প্রিভিউ, মডেল অনুযায়ী ছবির বিকল্প ও অনুসন্ধানযোগ্য কণ্ঠের সংগ্রহ ব্যবহার করুন।
+
+- **বহুভাষিক আউটপুট ও অগ্রগতি**: অন্তর্ভুক্ত বিকল্প ফন্ট জটিল লিপি ও ডান থেকে বাম সাবটাইটেলের প্রদর্শন উন্নত করে। প্রতিলিপি, অনুবাদ, ডাবিং ও রেন্ডারিংয়ের অগ্রগতি এবং পাওয়া গেলে সম্পন্ন ও মোট সংখ্যা দেখুন।
 
 <table width="100%">
 <thead>
@@ -95,17 +124,13 @@ Dashboard-এ নিবন্ধ, Xiaohongshu পোস্ট বা ছোট �
 </thead>
 <tbody>
 <tr><td valign="top">ভিডিও অনুবাদ</td><td valign="top">✅ উপলব্ধ</td><td>স্থানীয় বা সর্বজনীন ভিডিও আনুন; ক্লাউড বা স্থানীয় Whisper-এ প্রতিলিপি; LLM প্রসঙ্গে সাবটাইটেল ভাগ, সারিবিন্যাস, পরিভাষা ও অনুবাদ; দ্বিভাষিক সাবটাইটেল, ডাবিং বা নিজস্ব কণ্ঠের নমুনা, সাবটাইটেল শৈলী, অনুভূমিক/উল্লম্ব বিন্যাস; SRT, অডিও বা ভিডিও রপ্তানি</td></tr>
-<tr><td valign="top">ভিডিও ডাউনলোড</td><td valign="top">✅ উপলব্ধ</td><td>YouTube, Bilibili, X, TikTok, Instagram, Douyin, Facebook, Xiaohongshu, Pinterest ও Reddit-এর পৃথক সর্বজনীন ভিডিও বিশ্লেষণ; ফরম্যাট তুলনা করে ভিডিও বা অডিও ডাউনলোড। কিছু উৎসে প্ল্যাটফর্ম কুকি লাগতে পারে</td></tr>
-<tr><td valign="top">থাম্বনেইল তৈরি</td><td valign="top">✅ উপলব্ধ</td><td>বিষয়, ভিডিও লিংক ও ঐচ্ছিক রেফারেন্স ছবি থেকে একাধিক থাম্বনেইল তৈরি ও তুলনা</td></tr>
-<tr><td valign="top">ছবি তৈরি</td><td valign="top">✅ উপলব্ধ</td><td>প্রম্পট ও ঐচ্ছিক রেফারেন্স থেকে GPT Image ব্যবহার; অনুপাত ও সংখ্যা নির্ধারণ; প্রতিটি ছবি দেখা ও ডাউনলোড</td></tr>
-<tr><td valign="top">নিবন্ধ লেখা</td><td valign="top">✅ উপলব্ধ</td><td>বিষয়, লিংক, ভিডিও বা নথি থেকে সম্পাদনাযোগ্য বিষয়ের বিকল্প, রূপরেখা ও পূর্ণ নিবন্ধ; তৈরি ছবি যোগ এবং Markdown, HTML বা PDF রপ্তানি</td></tr>
+<tr><td valign="top">ভিডিও ডাউনলোড</td><td valign="top">✅ উপলব্ধ</td><td>YouTube, Bilibili, X, TikTok, Instagram, Douyin, Facebook, Xiaohongshu, Pinterest ও Reddit-এর পৃথক সর্বজনীন ভিডিও বিশ্লেষণ; ফরম্যাট তুলনা করে ভিডিও বা অডিও ডাউনলোড। কিছু উৎসে প্ল্যাটফর্ম কুকি লাগতে পারে। প্ল্যাটফর্মে সাবটাইটেল থাকলে তালিকা দেখুন ও SRT ডাউনলোড করুন; প্রথমে ইংরেজি, তারপর পাওয়া গেলে ইন্টারফেসের ভাষা দেখানো হয়।</td></tr>
+<tr><td valign="top">ছবি তৈরি</td><td valign="top">✅ উপলব্ধ</td><td>প্রম্পট ও ঐচ্ছিক রেফারেন্স থেকে GPT Image / Seedream / Kling Image / Gemini ব্যবহার; অনুপাত ও সংখ্যা নির্ধারণ; প্রতিটি ছবি দেখা ও ডাউনলোড</td></tr>
 <tr><td valign="top">Xiaohongshu পোস্ট</td><td valign="top">✅ উপলব্ধ</td><td>বিষয় বা উৎস থেকে পূর্ণ পোস্ট তৈরি; পাঠক, পোস্টের ধরন ও দৈর্ঘ্য নির্ধারণ; কপি বা ডাউনলোড</td></tr>
 <tr><td valign="top">ছোট ভিডিওর স্ক্রিপ্ট</td><td valign="top">✅ উপলব্ধ</td><td>বিষয় বা উৎস থেকে দর্শক, প্ল্যাটফর্ম, সময় ও সুর অনুযায়ী শুটিং-উপযোগী ভাগ করা স্ক্রিপ্ট; সম্পাদনা, কপি বা ডাউনলোড</td></tr>
 <tr><td valign="top">স্টিক-ফিগার অ্যানিমেশন</td><td valign="top">✅ উপলব্ধ</td><td>লেখা বা YouTube থেকে বর্ণনা, কণ্ঠ, একই পরিচয়ের চরিত্রসহ স্টোরিবোর্ড, সাবটাইটেল ও ডাউনলোডযোগ্য অ্যানিমেশন</td></tr>
-<tr><td valign="top">স্বয়ংক্রিয় ক্লিপ</td><td valign="top">নির্মাণাধীন</td><td>দীর্ঘ ভিডিও বিশ্লেষণ, গুরুত্বপূর্ণ মুহূর্ত খোঁজা ও নির্বাচিত অংশ থেকে পুনর্ব্যবহারযোগ্য ছোট ক্লিপ</td></tr>
-<tr><td valign="top">স্মার্ট ডাবিং</td><td valign="top">✅ উপলব্ধ</td><td>কণ্ঠ, গতি ও আবেগ নিয়ন্ত্রণসহ স্ক্রিপ্ট থেকে ভয়েসওভার</td></tr>
-<tr><td valign="top">ভিডিও তৈরি</td><td valign="top">✅ উপলব্ধ</td><td>প্রম্পট ও রেফারেন্স ছবি দিয়ে Seedance ভিডিও; প্রতিটি সংস্করণ দেখা, পুনরায় তৈরি ও ডাউনলোড</td></tr>
-<tr><td valign="top">ডিজিটাল অবতার</td><td valign="top">নির্মাণাধীন</td><td>স্ক্রিপ্ট, কণ্ঠ ও অবতার মিলিয়ে কথা বলা ব্যক্তির ভিডিও</td></tr>
+<tr><td valign="top">Text to Speech</td><td valign="top">✅ উপলব্ধ</td><td>কণ্ঠ, গতি ও আবেগ নিয়ন্ত্রণসহ স্ক্রিপ্ট থেকে ভয়েসওভার</td></tr>
+<tr><td valign="top">ভিডিও তৈরি</td><td valign="top">✅ উপলব্ধ</td><td>প্রম্পট ও রেফারেন্স ছবি দিয়ে Seedance / Kling / Veo ভিডিও; প্রতিটি সংস্করণ দেখা, পুনরায় তৈরি ও ডাউনলোড</td></tr>
 </tbody>
 </table>
 
@@ -150,8 +175,6 @@ OpenCreator-এ `SKILL.md` দিয়ে সংজ্ঞায়িত স্
 ## কথোপকথন ও কর্মক্ষেত্র একসঙ্গে
 
 স্বাভাবিকভাবে কাজের বর্ণনা দিন; সুনির্দিষ্ট নিয়ন্ত্রণ চাইলে ভিজ্যুয়াল টুল খুলুন।
-
-![OpenCreator কথোপকথন ও ভিজ্যুয়াল কর্মক্ষেত্রের সমন্বয়](../images/examples/opencreator-auto-clips-en.png)
 
 <a id="fine-grained-workspace-controls"></a>
 
@@ -296,6 +319,12 @@ https://github.com/user-attachments/assets/c2c7b528-0ef8-4ba9-b8ac-f9f92f6d4e71
 
 > ভিডিও উদাহরণ ও সাবটাইটেল সারিবিন্যাসের ছবিটি KrillinAI নাম থাকার সময় তৈরি।
 
+#### সাবটাইটেল এডিটর
+
+বিল্ট-ইন সাবটাইটেল এডিটরে মূল লেখা ও অনুবাদ পাশাপাশি সম্পাদনা, সিঙ্ক্রোনাইজড ভিডিও প্রিভিউ, প্লেব্যাকের সঙ্গে যুক্ত ওয়েভফর্ম ও টাইমলাইন এবং কাস্টমাইজযোগ্য সাবটাইটেল স্টাইল ব্যবহার করা যায়।
+
+![OpenCreator subtitle editor](../images/examples/video-translation-subtitle-editor-en.png)
+
 <a id="video-downloader"></a>
 
 ### ভিডিও ডাউনলোড
@@ -321,7 +350,7 @@ https://github.com/user-attachments/assets/c2c7b528-0ef8-4ba9-b8ac-f9f92f6d4e71
 
 ভিডিও ও অঞ্চল অনুযায়ী প্রাপ্যতা বদলায়; কিছু উৎসে প্ল্যাটফর্ম কুকি লাগে।
 
-![OpenCreator ভিডিও ডাউনলোডের ফরম্যাট নির্বাচন](../images/examples/video-downloader-formats-en.png)
+![OpenCreator ভিডিও ডাউনলোডের ফরম্যাট নির্বাচন](../images/examples/video-downloader-formats-and-subtitles-en.png)
 
 <a id="video-generation"></a>
 
@@ -330,18 +359,6 @@ https://github.com/user-attachments/assets/c2c7b528-0ef8-4ba9-b8ac-f9f92f6d4e71
 Seedance-এ টেক্সট প্রম্পট বা রেফারেন্স ছবি থেকে AI ভিডিও তৈরি করুন। মডেল, অনুপাত, রেজল্যুশন ও সময় নির্ধারণ করে প্রকল্পে প্রতিটি সংস্করণ দেখুন, আবার তৈরি বা ডাউনলোড করুন।
 
 ![Seedance দিয়ে OpenCreator ভিডিও তৈরি](../images/examples/video-generation-seedance-en.png)
-
-<a id="stick-figure-animation"></a>
-
-### স্টিক-ফিগার অ্যানিমেশন
-
-এই মৌলিক চরিত্রসমষ্টি OpenCreator শিল্পী [Harbor Hsia](https://www.behance.net/xiaheyuan1)-এর সঙ্গে তৈরি করেছে, যিনি [Behance-এর Stickman](https://www.behance.net/gallery/254715463/Stickman)-এর স্রষ্টা। অন্তর্ভুক্ত চরিত্রগুলোর পরিচয় পুরো অ্যানিমেশন কর্মপ্রবাহে একই থাকে।
-
-![শিল্পীর সহযোগিতায় OpenCreator স্টিক-ফিগার চরিত্র](../images/examples/stick-figure-characters.webp)
-
-স্ক্রিপ্ট পর্যালোচনা, বর্ণনা, সময়, স্টোরিবোর্ড, সাবটাইটেল ও রেন্ডারিংয়ের নির্দেশিত ধাপ দিয়ে লেখা বা YouTube কনটেন্টকে পূর্ণ ডাউনলোডযোগ্য অ্যানিমেশনে রূপ দিন।
-
-![OpenCreator স্টিক-ফিগার অ্যানিমেশনের ফ্রেম](../images/examples/stick-figure-animation-frame.jpg)
 
 <a id="quick-start"></a>
 
@@ -582,7 +599,7 @@ OpenCreator-এ পরিকল্পনা বাছুন। কিনতে S
 | এনভায়রনমেন্ট ভেরিয়েবল | ডিফল্ট | উদ্দেশ্য |
 | --- | --- | --- |
 | `OPENCREATOR_DATA_DIR` | `.runtime` | OpenCreator ডেটাবেস, Run, সংযুক্তি ও পরিচালিত কর্মক্ষেত্র |
-| `OPENCREATOR_GATEWAY_ORIGIN` | `https://www.open-creator.ai` | লগইন, সাবস্ক্রিপশন, ক্রেডিট ও অফিশিয়াল মডেল পরিষেবার Gateway; স্থানীয় Gateway হলে বদলান |
+| `OPENCREATOR_GATEWAY_ORIGIN` | `https://open-creator.ai` | লগইন, সাবস্ক্রিপশন, ক্রেডিট ও অফিশিয়াল মডেল পরিষেবার Gateway; স্থানীয় Gateway হলে বদলান |
 | `OPENCREATOR_CODEX_BIN` | `codex` | Codex CLI executable-এর পাথ |
 | `CODEX_HOME` | `~/.codex` | Codex সেশন, কনফিগারেশন, Skills, MCP ও Profiles-এর প্রামাণিক উৎস |
 | `OPENCREATOR_DEFAULT_CWD` | বর্তমান কাজের ফোল্ডার | daemon-এর ডিফল্ট কাজের ফোল্ডার |
@@ -671,7 +688,7 @@ pnpm --filter @opencreator/daemon test -- test/smoke/real-codex-smoke.test.ts
 
 ## কমিউনিটি
 
-<p><strong>অন্তত 100 দেশ ও অঞ্চলের</strong> GitHub ব্যবহারকারী OpenCreator-কে স্টার দিয়েছেন।</p>
+<p><strong>অন্তত 109 দেশ ও অঞ্চলের</strong> GitHub ব্যবহারকারী OpenCreator-কে স্টার দিয়েছেন।</p>
 
 <img src="../images/star-coverage-map.svg" alt="OpenCreator-কে GitHub স্টার দেওয়া দেশ ও অঞ্চলের মানচিত্র" width="760" />
 
@@ -684,7 +701,6 @@ pnpm --filter @opencreator/daemon test -- test/smoke/real-codex-smoke.test.ts
 <table border="1" cellpadding="12">
   <tr>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/wulien.svg" width="64" height="64" alt="wulien avatar" /><br /><a href="https://github.com/wulien">wulien</a><br />কোড ও ত্রুটি সংশোধন</td>
-    <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/dle-kb.svg" width="64" height="64" alt="DLe-kb avatar" /><br /><a href="https://github.com/DLe-kb">DLe-kb</a><br />সৃজনশীল টেমপ্লেট</td>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/xiaheyuan.svg" width="64" height="64" alt="xiaheyuan avatar" /><br /><a href="https://github.com/xiaheyuan">xiaheyuan</a><br />ডিজাইন ও রিসোর্স</td>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/krillinai.svg" width="64" height="64" alt="krillinai avatar" /><br /><a href="https://github.com/krillinai">krillinai</a><br />Skills ও নথি</td>
     <td align="center" valign="middle" width="160" height="160"><img src="../images/contributors/hbxugang.svg" width="64" height="64" alt="hbxugang avatar" /><br /><a href="https://github.com/hbxugang">hbxugang</a><br />এন্টারপ্রাইজ স্থাপন</td>
