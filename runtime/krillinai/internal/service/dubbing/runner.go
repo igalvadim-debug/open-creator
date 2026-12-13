@@ -9,6 +9,8 @@ import (
 	"krillin-ai/pkg/util"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 )
 
 type Result struct {
@@ -21,18 +23,75 @@ type Result struct {
 }
 
 type Runner struct {
-	deps Dependencies
+	deps  Dependencies
+	cache segmentCache
+}
+
+const defaultRewriteConcurrency = 3
+
+type repairProgressTracker struct {
+	total   int
+	pending map[int]struct{}
+	report  func(completed, total int)
+}
+
+func newRepairProgressTracker(plan []PlanItem, report func(completed, total int)) *repairProgressTracker {
+	pending := make(map[int]struct{}, len(plan))
+	for _, item := range plan {
+		pending[item.Index] = struct{}{}
+	}
+	tracker := &repairProgressTracker{total: len(pending), pending: pending, report: report}
+	if report != nil {
+		report(0, tracker.total)
+	}
+	return tracker
+}
+
+func (t *repairProgressTracker) mark(cueID int) {
+	if t == nil || t.report == nil {
+		return
+	}
+	if _, ok := t.pending[cueID]; !ok {
+		return
+	}
+	delete(t.pending, cueID)
+	t.report(t.total-len(t.pending), t.total)
+}
+
+func (t *repairProgressTracker) finishWithFallback() {
+	if t == nil || t.report == nil || len(t.pending) == 0 {
+		return
+	}
+	clear(t.pending)
+	t.report(t.total, t.total)
 }
 
 func NewRunner(deps Dependencies) *Runner {
-	if deps.Config.MaxChunkSize <= 0 {
+	if deps.Config == (Config{}) {
 		deps.Config = DefaultConfig()
+	} else {
+		defaults := DefaultConfig()
+		if deps.Config.RewriteMaxAttempts <= 0 {
+			deps.Config.RewriteMaxAttempts = defaults.RewriteMaxAttempts
+		}
+		if deps.Config.Estimator == "" {
+			deps.Config.Estimator = defaults.Estimator
+		}
+		if deps.Config.MaxTimingOverrunRatio <= 0 {
+			deps.Config.MaxTimingOverrunRatio = defaults.MaxTimingOverrunRatio
+		}
+		if deps.Config.MaxSubtitleChars <= 0 {
+			deps.Config.MaxSubtitleChars = defaults.MaxSubtitleChars
+		}
 	}
 	if deps.FFmpeg == nil {
 		deps.FFmpeg = defaultFFmpegRunner
 	}
 	if deps.Duration == nil {
-		deps.Duration = util.GetAudioDuration
+		deps.Duration = util.GetSpeechDuration
+		if deps.SpeechBounds == nil {
+			deps.SpeechBounds = util.GetSpeechBounds
+		}
 	}
 	if deps.OutputAudio == "" && deps.Workdir != "" {
 		deps.OutputAudio = filepath.Join(deps.Workdir, types.TtsResultAudioFileName)
@@ -40,7 +99,7 @@ func NewRunner(deps Dependencies) *Runner {
 	if deps.OutputVideo == "" && deps.Workdir != "" {
 		deps.OutputVideo = filepath.Join(deps.Workdir, types.SubtitleTaskVideoWithTtsFileName)
 	}
-	return &Runner{deps: deps}
+	return &Runner{deps: deps, cache: segmentCache(os.Getenv("OPENCREATOR_KRILLIN_DUBBING_CACHE"))}
 }
 
 func (r *Runner) Run(ctx context.Context) (Result, error) {
@@ -70,34 +129,56 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		return Result{}, err
 	}
 
-	planner := NewPlanner(r.deps.Config, NewStatisticalEstimator(), NewLLMOptimizer(r.deps.Chat))
-	plan, chunks, err := planner.Plan(cues, r.deps.Language)
+	r.reportPhase("planning_voice")
+	optimizer := NewLLMOptimizer(r.deps.Chat, r.deps.Language, r.deps.Config.MaxSubtitleChars)
+	planner := NewPlanner(r.deps.Config, NewStatisticalEstimator())
+	plan, err := planner.PlanContext(ctx, cues, r.deps.Language)
+	if err != nil {
+		return Result{}, err
+	}
+	if r.deps.SourceSRT != "" {
+		if err := attachSourceTexts(plan, r.deps.SourceSRT); err != nil {
+			return Result{}, err
+		}
+	}
+	r.reportPhase("generating_voice")
+	estimator, preflight, err := r.synthesizeInitialPlan(ctx, plan, planner.estimator, optimizer, segmentsDir)
 	if err != nil {
 		return Result{}, err
 	}
 
-	plan, chunks, err = GenerateRawChunkSegments(
-		ctx,
-		r.deps.TTS,
-		plan,
-		chunks,
-		r.deps.Voice,
-		segmentsDir,
-		r.deps.FFmpeg,
-		r.deps.Duration,
-		r.deps.ReportProgress,
-	)
+	repairPlan := make([]PlanItem, 0)
+	for _, index := range overlongPlanIndexes(plan) {
+		repairPlan = append(repairPlan, plan[index])
+	}
+	r.reportPhase("repairing_voice")
+	repairProgress := newRepairProgressTracker(repairPlan, r.deps.ReportRepairProgress)
+	plan, err = r.rewriteOverlongSegments(ctx, plan, estimator, optimizer, segmentsDir, repairProgress.mark)
 	if err != nil {
 		return Result{}, err
 	}
-
-	fitted, fittedChunks, report, err := FitTimeline(plan, chunks, r.deps.Config)
+	plan, err = r.mergeStubbornSegments(ctx, plan, estimator, optimizer, segmentsDir, repairProgress.mark)
 	if err != nil {
+		return Result{}, err
+	}
+	repairProgress.finishWithFallback()
+
+	r.reportPhase("fitting_voice")
+	fitted, report, err := FitSegmentsWithConfig(plan, r.deps.Config)
+	report.Preflight = preflight
+	if err != nil {
+		// Preserve the measured mismatch so a failed job explains whether the
+		// source speech window or the target TTS duration caused the overflow.
+		_ = writeJSON(filepath.Join(dubbingDir, DubbingReportName), report)
 		return Result{}, err
 	}
 
 	dubSRT := filepath.Join(dubbingDir, DubSubtitleFileName)
-	if err := WriteSRTFile(dubSRT, BuildDubCues(fitted)); err != nil {
+	finalCues := BuildDubCues(fitted)
+	if err := WriteSRTFile(r.deps.InputSRT, finalCues); err != nil {
+		return Result{}, fmt.Errorf("write final target subtitles: %w", err)
+	}
+	if err := WriteSRTFile(dubSRT, finalCues); err != nil {
 		return Result{}, err
 	}
 	if err := writeJSON(filepath.Join(dubbingDir, DubbingPlanFileName), fitted); err != nil {
@@ -110,7 +191,8 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	if err := ensureParentDir(r.deps.OutputAudio); err != nil {
 		return Result{}, err
 	}
-	if err := AssembleChunkAudio(fitted, fittedChunks, segmentsDir, r.deps.OutputAudio, r.deps.FFmpeg); err != nil {
+	r.reportPhase("assembling_voice")
+	if err := assembleAudioWithBounds(fitted, segmentsDir, r.deps.OutputAudio, r.deps.FFmpeg, r.deps.SpeechBounds); err != nil {
 		return Result{}, err
 	}
 	if err := ensureNonEmptyFile(r.deps.OutputAudio, "output audio"); err != nil {
@@ -121,6 +203,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		if err := ensureParentDir(r.deps.OutputVideo); err != nil {
 			return Result{}, err
 		}
+		r.reportPhase("muxing_voice")
 		if err := r.deps.FFmpeg(buildMuxArgs(r.deps.InputVideo, r.deps.OutputAudio, r.deps.OutputVideo)); err != nil {
 			return Result{}, err
 		}
@@ -133,12 +216,227 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 
 	return Result{
 		Plan:   fitted,
-		Chunks: fittedChunks,
+		Chunks: nil,
 		Report: report,
 		DubSRT: dubSRT,
 		Audio:  r.deps.OutputAudio,
 		Video:  r.deps.OutputVideo,
 	}, nil
+}
+
+func (r *Runner) rewriteOverlongSegments(ctx context.Context, plan []PlanItem, estimator DurationEstimator, optimizer TextOptimizer, segmentsDir string, progress ...func(int)) ([]PlanItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var reportProgress func(int)
+	if len(progress) > 0 {
+		reportProgress = progress[0]
+	}
+	markProgress := func(cueID int) {
+		if reportProgress != nil {
+			reportProgress(cueID)
+		}
+	}
+	maxAttempts := r.deps.Config.RewriteMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultConfig().RewriteMaxAttempts
+	}
+	maxAcceptedRatio := 1 + normalizeTimingConfig(r.deps.Config).MaxTimingOverrunRatio
+	withinTolerance := func(item PlanItem) bool {
+		slot := item.OriginalEnd - item.OriginalStart
+		return slot > 0 && item.ActualDuration/slot <= maxAcceptedRatio+timelineComparisonEpsilon
+	}
+	for _, index := range overlongPlanIndexes(plan) {
+		item := plan[index]
+		if withinTolerance(item) {
+			markProgress(item.Index)
+		}
+	}
+	for {
+		overlong := overlongPlanIndexes(plan)
+		pending := make([]int, 0, len(overlong))
+		for _, index := range overlong {
+			item := plan[index]
+			slot := item.OriginalEnd - item.OriginalStart
+			if slot <= 0 || item.RewriteAttempts >= maxAttempts {
+				continue
+			}
+			// Small measured overruns are fitted directly. The estimator must not
+			// turn an uncertain prediction into an unnecessary LLM request.
+			if withinTolerance(item) {
+				continue
+			}
+			pending = append(pending, index)
+		}
+		if len(pending) == 0 || !r.deps.Config.EnableTextRewrite || optimizer == nil {
+			return plan, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		type rewriteResult struct {
+			index     int
+			rewritten string
+			err       error
+		}
+		workers := 1
+		if concurrent, ok := optimizer.(interface{ SupportsConcurrentRequests() bool }); ok && concurrent.SupportsConcurrentRequests() {
+			workers = defaultRewriteConcurrency
+		}
+		if workers > len(pending) {
+			workers = len(pending)
+		}
+		results := make(chan rewriteResult, len(pending))
+		jobs := make(chan int)
+		var wait sync.WaitGroup
+		wait.Add(workers)
+		for worker := 0; worker < workers; worker++ {
+			go func() {
+				defer wait.Done()
+				for index := range jobs {
+					item := plan[index]
+					slot := item.OriginalEnd - item.OriginalStart
+					attempt := item.RewriteAttempts + 1
+					reason := fmt.Sprintf("measured_too_long: actual_duration=%.3f, slot_duration=%.3f, quality_target_ratio=%.2f, rewrite_attempt=%d/%d", item.ActualDuration, slot, measuredRewriteQualityTargetRatio, attempt, maxAttempts)
+					rewritten, err := r.rewriteSegmentCandidate(ctx, plan, index, optimizer, slot, item.ActualDuration, reason, true)
+					select {
+					case results <- rewriteResult{index: index, rewritten: rewritten, err: err}:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+		}
+		go func() {
+			defer close(results)
+			defer wait.Wait()
+			defer close(jobs)
+			for _, index := range pending {
+				select {
+				case jobs <- index:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		collected := make(map[int]rewriteResult, len(pending))
+		for result := range results {
+			collected[result.index] = result
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		changed := make([]int, 0, len(pending))
+		for _, index := range pending {
+			item := &plan[index]
+			item.RewriteAttempts++
+			result := collected[index]
+			if result.err != nil {
+				continue
+			}
+			rewritten := strings.TrimSpace(result.rewritten)
+			if rewritten == "" || rewritten == item.SpokenText {
+				continue
+			}
+			item.SpokenText = rewritten
+			if estimator != nil {
+				estimate, confidence, estimateErr := estimator.Estimate(item.SpokenText, r.deps.Language)
+				if estimateErr != nil {
+					return nil, fmt.Errorf("estimate rewritten subtitle %d: %w", item.Index, estimateErr)
+				}
+				item.EstimatedDuration = estimate
+				item.EstimateConfidence = confidence
+			}
+			changed = append(changed, index)
+		}
+		if len(changed) == 0 {
+			continue
+		}
+		if err := generateRawSegmentIndexes(ctx, r.deps.TTS, plan, changed, r.deps.Voice, segmentsDir, r.deps.FFmpeg, r.deps.Duration, r.cache, func(index int) {
+			item := plan[index]
+			if withinTolerance(item) {
+				markProgress(item.Index)
+			}
+		}); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (r *Runner) rewriteSegmentCandidate(ctx context.Context, plan []PlanItem, index int, optimizer TextOptimizer, availableSeconds, actualSeconds float64, reason string, measured bool) (string, error) {
+	item := plan[index]
+	if strings.TrimSpace(item.SourceText) == "" {
+		return optimizer.Optimize(ctx, item.SpokenText, availableSeconds, reason)
+	}
+
+	if measured {
+		if contextualOptimizer, ok := optimizer.(ContextualMeasuredTextOptimizer); ok {
+			return contextualOptimizer.OptimizeWithSourceMeasuredContext(ctx, item.SourceText, item.SpokenText, availableSeconds, actualSeconds, reason, rewriteContextFor(plan, index))
+		}
+		if measuredOptimizer, ok := optimizer.(MeasuredSourceAwareTextOptimizer); ok {
+			return measuredOptimizer.OptimizeWithSourceMeasured(ctx, item.SourceText, item.SpokenText, availableSeconds, actualSeconds, reason)
+		}
+	}
+	if sourceOptimizer, ok := optimizer.(SourceAwareTextOptimizer); ok {
+		return sourceOptimizer.OptimizeWithSource(ctx, item.SourceText, item.SpokenText, availableSeconds, reason)
+	}
+	return "", fmt.Errorf("source-aware optimizer is unavailable")
+}
+
+func rewriteContextFor(plan []PlanItem, index int) RewriteContext {
+	surrounding := RewriteContext{OriginalTarget: plan[index].OriginalText}
+	if index > 0 {
+		surrounding.PreviousSource = plan[index-1].SourceText
+		surrounding.PreviousTarget = plan[index-1].OriginalText
+	}
+	if index+1 < len(plan) {
+		surrounding.NextSource = plan[index+1].SourceText
+		surrounding.NextTarget = plan[index+1].OriginalText
+	}
+	return surrounding
+}
+
+func attachSourceTexts(plan []PlanItem, sourcePath string) error {
+	cues, err := ParseSRTFile(sourcePath)
+	if err != nil {
+		return fmt.Errorf("parse source subtitles for dubbing: %w", err)
+	}
+	byIndex := make(map[int]Cue, len(cues))
+	for _, cue := range cues {
+		byIndex[cue.Index] = cue
+	}
+	for i := range plan {
+		indexes := plan[i].CueIndexes
+		if len(indexes) == 0 {
+			indexes = []int{plan[i].Index}
+		}
+		parts := make([]string, 0, len(indexes))
+		for _, index := range indexes {
+			cue, ok := byIndex[index]
+			if !ok {
+				return fmt.Errorf("source subtitle cue %d missing for target cue %d", index, plan[i].Index)
+			}
+			text := strings.TrimSpace(cue.Text)
+			if text != "" {
+				parts = append(parts, text)
+			}
+		}
+		plan[i].SourceText = strings.Join(parts, " ")
+	}
+	return nil
+}
+
+func overlongPlanIndexes(plan []PlanItem) []int {
+	overlong := make([]int, 0)
+	for i, item := range plan {
+		slot := item.OriginalEnd - item.OriginalStart
+		if slot > 0 && item.ActualDuration > slot+timelineComparisonEpsilon {
+			overlong = append(overlong, i)
+		}
+	}
+	return overlong
 }
 
 func (r *Runner) validate() error {
@@ -201,4 +499,10 @@ func writeJSON(path string, value any) error {
 	}
 	data = append(data, '\n')
 	return os.WriteFile(path, data, 0644)
+}
+
+func (r *Runner) reportPhase(phase string) {
+	if r.deps.ReportPhase != nil {
+		r.deps.ReportPhase(phase)
+	}
 }
