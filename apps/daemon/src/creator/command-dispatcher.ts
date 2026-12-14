@@ -68,8 +68,10 @@ export function createCreatorCommandDispatcher(input: {
     return dispatchCommand(jobId, request, 'system', identity);
   }
 
-  async function dispatchAsync(jobId: string, request: CreatorCommandRequest, actor: CreatorActor): Promise<CreatorCommandDispatchResult> {
-    if (request.action !== 'resolve-provider-request' || request.input.decision !== 'query' || input.receipts.getReceiptByKey(jobId, request.idempotencyKey)) return dispatch(jobId, request, actor);
+  async function dispatchAsync(jobId: string, request: CreatorCommandRequest, actor: CreatorActor, beforeApply?: (job: CreatorJob) => void): Promise<CreatorCommandDispatchResult> {
+    if (request.action !== 'resolve-provider-request' || request.input.decision !== 'query' || input.receipts.getReceiptByKey(jobId, request.idempotencyKey)) {
+      return dispatchCommand(jobId, request, actor, undefined, false, beforeApply);
+    }
     const job = input.service.getJob(jobId);
     if (!job) throw new CreatorCommandError('creator_job_not_found', 'Creator job not found');
     if (job.revision !== request.expectedRevision) throw new CreatorCommandError('creator_revision_conflict', 'Creator job revision changed', job.revision);
@@ -95,7 +97,8 @@ export function createCreatorCommandDispatcher(input: {
       parentStageRunId?: string;
       resumedFromStageRunId?: string;
     },
-    queriedProvider = false
+    queriedProvider = false,
+    beforeApply?: (job: CreatorJob) => void
   ): CreatorCommandDispatchResult {
     if (request.action === 'resolve-provider-request' && request.input.decision === 'query' && !queriedProvider && !input.receipts.getReceiptByKey(jobId, request.idempotencyKey)) {
       throw new CreatorCommandError('creator_provider_query_required', 'Use asynchronous dispatch to query a provider request');
@@ -137,6 +140,7 @@ export function createCreatorCommandDispatcher(input: {
         const expectedRevision = canRebaseVideoDownloadQueue(current, request)
           ? current!.revision
           : request.expectedRevision;
+        if (current?.revision === expectedRevision) beforeApply?.(current);
         const actionResponse = input.service.applyAction(jobId, {
           actor,
           action: request.action,
@@ -334,7 +338,7 @@ function stageRequestProgress(
     if (job.state.sourceType === 'file' || typeof sourceUrl !== 'string' || videoSourceIdentity(sourceUrl) === null) {
       throw new CreatorCommandError('unsupported_source', 'A supported public video URL is required for preview');
     }
-    return { previewSourceUrl: sourceUrl };
+    return { previewSourceUrl: sourceUrl, ...(input.backgroundSourceDownload === true ? { backgroundSourceDownload: true } : {}) };
   }
   if (
     job.templateId !== 'video-download'
@@ -365,9 +369,18 @@ function stageRequestProgress(
       job.revision
     );
   }
+  const resumed = typeof input.resumedFromStageRunId === 'string'
+    ? job.stages.find(stage => stage.id === input.resumedFromStageRunId)
+    : undefined;
+  if (input.resumedFromStageRunId !== undefined && (!resumed || resumed.stageId !== 'download'
+    || !['canceled', 'interrupted'].includes(resumed.status) || resumed.progress.downloadControl === 'canceled'
+    || resumed.progress.sourceUrl !== sourceUrl || resumed.progress.optionId !== optionId)) {
+    throw new CreatorCommandError('creator_job_not_resumable', 'This download cannot be resumed. Select the format again to start a new download.');
+  }
   const probeArtifact = [...job.artifacts].reverse().find(artifact => (
     artifact.kind === 'download_probe'
     && artifact.status === 'completed'
+    && (resumed === undefined || artifact.id === resumed.progress.probeArtifactId)
     && readOptionalString(artifact.metadata.requestedUrl)?.trim() === sourceUrl.trim()
   ));
   const options = Array.isArray(probeArtifact?.metadata.options)
@@ -430,7 +443,13 @@ function stageRequestProgress(
     optionId,
     mediaType: selectedMediaType,
     sourceUrl,
-    probeArtifactId: probeArtifact.id
+    probeArtifactId: probeArtifact.id,
+    ...(resumed === undefined ? {} : {
+      percent: resumed.progress.percent ?? 0,
+      bytesPerSecond: null,
+      // Older runs used their own directory, even when they were resumed before this fix.
+      downloadWorkdirStageRunId: resumed.progress.downloadWorkdirStageRunId ?? resumed.id
+    })
   };
 }
 
