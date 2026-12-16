@@ -5,12 +5,30 @@ import (
 	"errors"
 	"fmt"
 	"krillin-ai/internal/types"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
+const defaultTTSConcurrency = 3
+
+type concurrentTTS interface {
+	SupportsConcurrentRequests() bool
+}
+
 func GenerateRawSegments(ctx context.Context, tts types.Ttser, plan []PlanItem, voice, dir string, run CommandRunner, duration DurationProbe) ([]PlanItem, error) {
+	return GenerateRawSegmentsWithProgress(ctx, tts, plan, voice, dir, run, duration, nil)
+}
+
+// GenerateRawSegmentsWithProgress creates one natural-speed audio file per cue
+// and measures each waveform immediately after synthesis.
+func GenerateRawSegmentsWithProgress(ctx context.Context, tts types.Ttser, plan []PlanItem, voice, dir string, run CommandRunner, duration DurationProbe, reportProgress func(completed, total int)) ([]PlanItem, error) {
+	return generateRawSegmentsWithProgress(ctx, tts, plan, voice, dir, run, duration, reportProgress, "")
+}
+
+func generateRawSegmentsWithProgress(ctx context.Context, tts types.Ttser, plan []PlanItem, voice, dir string, run CommandRunner, duration DurationProbe, reportProgress func(completed, total int), cache segmentCache) ([]PlanItem, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -25,34 +43,168 @@ func GenerateRawSegments(ctx context.Context, tts types.Ttser, plan []PlanItem, 
 	if err := os.MkdirAll(rawDir, 0755); err != nil {
 		return nil, err
 	}
-
-	for i := range plan {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	if reportProgress != nil {
+		reportProgress(0, len(plan))
+	}
+	completed := 0
+	if err := generateRawSegmentIndexes(ctx, tts, plan, allPlanIndexes(len(plan)), voice, dir, run, duration, cache, func(int) {
+		completed++
+		if reportProgress != nil {
+			reportProgress(completed, len(plan))
 		}
+	}); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
 
-		output := filepath.Join(rawDir, fmt.Sprintf("%d.wav", plan[i].Index))
-		if IsSilenceOnlyText(plan[i].SpokenText) {
-			if err := WriteTinySilence(output, run); err != nil {
-				return nil, err
+func generateRawSegmentIndexes(ctx context.Context, tts types.Ttser, plan []PlanItem, indexes []int, voice, dir string, run CommandRunner, duration DurationProbe, cache segmentCache, onCompleted func(int)) error {
+	return runSegmentJobs(ctx, tts, len(plan), indexes, func(index int) error {
+		return generateRawSegment(ctx, tts, &plan[index], voice, dir, run, duration, cache)
+	}, onCompleted)
+}
+
+func runSegmentJobs(ctx context.Context, tts types.Ttser, planSize int, indexes []int, generate func(int) error, onCompleted func(int)) error {
+	if len(indexes) == 0 {
+		return nil
+	}
+	workers := 1
+	if capable, ok := tts.(concurrentTTS); ok && capable.SupportsConcurrentRequests() {
+		workers = defaultTTSConcurrency
+	}
+	if workers > len(indexes) {
+		workers = len(indexes)
+	}
+	if workers <= 1 {
+		for _, index := range indexes {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		} else {
-			if tts == nil {
-				return nil, errors.New("tts is required for non-silence text")
+			if index < 0 || index >= planSize {
+				return fmt.Errorf("segment index %d out of range", index)
 			}
-			if err := retryTTS(tts, plan[i].SpokenText, voice, output, 3); err != nil {
-				return nil, fmt.Errorf("tts segment %d failed: %w", plan[i].Index, err)
+			if err := generate(index); err != nil {
+				return err
+			}
+			if onCompleted != nil {
+				onCompleted(index)
 			}
 		}
-
-		dur, err := duration(output)
-		if err != nil {
-			return nil, fmt.Errorf("measure segment %d duration failed for %s: %w", plan[i].Index, output, err)
-		}
-		plan[i].ActualDuration = dur
+		return nil
 	}
 
-	return plan, nil
+	type jobResult struct {
+		index int
+		err   error
+	}
+	jobs := make(chan int)
+	results := make(chan jobResult, len(indexes))
+	var wait sync.WaitGroup
+	wait.Add(workers)
+	for worker := 0; worker < workers; worker++ {
+		go func() {
+			defer wait.Done()
+			for index := range jobs {
+				if index < 0 || index >= planSize {
+					results <- jobResult{index: index, err: fmt.Errorf("segment index %d out of range", index)}
+					continue
+				}
+				err := generate(index)
+				results <- jobResult{index: index, err: err}
+			}
+		}()
+	}
+	go func() {
+		defer close(results)
+		defer wait.Wait()
+		defer close(jobs)
+		for _, index := range indexes {
+			select {
+			case jobs <- index:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	var firstErr error
+	for result := range results {
+		if result.err != nil {
+			if firstErr == nil {
+				firstErr = result.err
+			}
+			continue
+		}
+		if onCompleted != nil {
+			onCompleted(result.index)
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
+func allPlanIndexes(length int) []int {
+	indexes := make([]int, length)
+	for index := range indexes {
+		indexes[index] = index
+	}
+	return indexes
+}
+
+func generateRawSegment(ctx context.Context, tts types.Ttser, item *PlanItem, voice, dir string, run CommandRunner, duration DurationProbe, cache segmentCache) error {
+	if item == nil {
+		return errors.New("plan item is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if run == nil {
+		run = defaultFFmpegRunner
+	}
+	if duration == nil {
+		return errors.New("duration probe is required")
+	}
+
+	rawDir := filepath.Join(dir, "raw")
+	if err := os.MkdirAll(rawDir, 0755); err != nil {
+		return err
+	}
+	output := filepath.Join(rawDir, fmt.Sprintf("%d.wav", item.Index))
+	var checkpoint string
+	if IsSilenceOnlyText(item.SpokenText) {
+		if err := WriteTinySilence(output, run); err != nil {
+			return fmt.Errorf("write silence segment %d failed: %w", item.Index, err)
+		}
+	} else {
+		checkpoint = cache.path(item, voice)
+		if restoreSegment(checkpoint, output) {
+			if measured, err := duration(output); err == nil && measured > 0 && !math.IsInf(measured, 0) {
+				item.ActualDuration = measured
+				return nil
+			}
+		}
+		if tts == nil {
+			return errors.New("tts is required for non-silence text")
+		}
+		if err := retryTTS(tts, item.SpokenText, voice, output, 3); err != nil {
+			return fmt.Errorf("tts segment %d failed: %w", item.Index, err)
+		}
+	}
+
+	dur, err := duration(output)
+	if err != nil {
+		return fmt.Errorf("measure segment %d duration failed for %s: %w", item.Index, output, err)
+	}
+	item.ActualDuration = dur
+	if dur > 0 && !math.IsInf(dur, 0) {
+		saveSegment(checkpoint, output)
+	}
+	return nil
 }
 
 func GenerateRawChunkSegments(
@@ -83,6 +235,9 @@ func GenerateRawChunkSegments(
 
 	outPlan := append([]PlanItem(nil), plan...)
 	outChunks := append([]Chunk(nil), chunks...)
+	if reportProgress != nil {
+		reportProgress(0, len(outChunks))
+	}
 	for i := range outChunks {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
