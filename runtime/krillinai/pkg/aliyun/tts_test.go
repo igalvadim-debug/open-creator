@@ -26,6 +26,9 @@ func TestSynthesizeUsesQwenTTSRequestAndDownloadsAudio(t *testing.T) {
 			if r.Header.Get("Authorization") != "Bearer dashscope-key" {
 				t.Fatalf("authorization = %q", r.Header.Get("Authorization"))
 			}
+			if r.Header.Get("api-key") != "dashscope-key" {
+				t.Fatalf("api-key = %q", r.Header.Get("api-key"))
+			}
 			var request map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				t.Fatalf("decode request: %v", err)
@@ -93,6 +96,13 @@ func TestListVoicesUsesBuiltinQwenCatalogWithoutCredentials(t *testing.T) {
 		if !containsVoice(voices, code) {
 			t.Fatalf("ListVoices() missing %q", code)
 		}
+	}
+}
+
+func TestTtsClientDisablesConcurrentRequestsForProviderQuota(t *testing.T) {
+	client := NewTtsClient("http://127.0.0.1:1", "unused-key", "", "")
+	if client.SupportsConcurrentRequests() {
+		t.Fatal("SupportsConcurrentRequests() = true, want serial requests for the provider quota")
 	}
 }
 
