@@ -11,6 +11,7 @@ import (
 	"krillin-ai/internal/storage"
 	subtitlestyle "krillin-ai/internal/subtitle_style"
 	"krillin-ai/internal/types"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -19,15 +20,17 @@ import (
 )
 
 type RenderVideoRequest struct {
-	Workdir       string
-	InputVideo    string
-	AudioFile     string
-	SubtitleFile  string
-	OutputFile    string
-	Horizontal    bool
-	StepParam     *types.SubtitleTaskStepParam
-	PreviewWidth  int
-	PreviewHeight int
+	Workdir          string
+	InputVideo       string
+	AudioFile        string
+	SubtitleFile     string
+	SubtitleDocument string
+	OutputFile       string
+	Horizontal       bool
+	NoSubtitle       bool
+	StepParam        *types.SubtitleTaskStepParam
+	PreviewWidth     int
+	PreviewHeight    int
 }
 
 type resolutionProbe func(inputVideo string) (int, int, error)
@@ -74,7 +77,7 @@ func buildEmbedSubtitleArgs(req RenderVideoRequest) ([]string, string) {
 		"-i", req.InputVideo,
 	}
 	if req.AudioFile != "" {
-		args = append(args, "-i", req.AudioFile, "-map", "0:v:0", "-map", "1:a:0", "-shortest")
+		args = append(args, "-i", req.AudioFile, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest")
 	}
 	return append(args,
 		"-vf", filter,
@@ -84,6 +87,62 @@ func buildEmbedSubtitleArgs(req RenderVideoRequest) ([]string, string) {
 		"-b:a", "192k",
 		req.OutputFile,
 	), assPath
+}
+
+func probeVideoCodec(inputVideo string) (string, error) {
+	if strings.TrimSpace(storage.FfprobePath) == "" {
+		return "", fmt.Errorf("ffprobe path is empty")
+	}
+	cmd := exec.Command(
+		storage.FfprobePath,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=codec_name",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		inputVideo,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Fields(strings.TrimSpace(string(out)))
+	if len(lines) == 0 {
+		return "", fmt.Errorf("video codec unavailable for %s", inputVideo)
+	}
+	return strings.ToLower(strings.TrimSpace(lines[0])), nil
+}
+
+func canCopyVideoStream(codec string) bool {
+	return strings.EqualFold(strings.TrimSpace(codec), "h264")
+}
+
+func buildNoSubtitleArgs(req RenderVideoRequest, copyVideo bool, videoDuration float64) []string {
+	hasValidDuration := !math.IsNaN(videoDuration) && !math.IsInf(videoDuration, 0) && videoDuration > 0
+	args := []string{
+		"-y",
+		"-i", req.InputVideo,
+	}
+	if req.AudioFile != "" {
+		audioFilter := "apad"
+		if hasValidDuration {
+			// Bound apad to the probed duration so FFmpeg 7.1 terminates cleanly with -c:v copy and -shortest.
+			audioFilter = fmt.Sprintf("apad=whole_dur=%.3f", videoDuration+1.0)
+		} else {
+			copyVideo = false
+		}
+		args = append(args, "-i", req.AudioFile, "-map", "0:v:0", "-map", "1:a:0", "-af", audioFilter, "-shortest")
+	}
+	if copyVideo {
+		args = append(args, "-c:v", "copy")
+	} else {
+		args = append(args, "-c:v", "libx264", "-preset", "fast")
+	}
+	return append(args,
+		"-c:a", "aac",
+		"-b:a", "192k",
+		"-movflags", "+faststart",
+		req.OutputFile,
+	)
 }
 
 func buildAssFilterExpression(assPath, fontsDir string) string {
@@ -122,21 +181,39 @@ func renderSubtitleFile(ctx context.Context, req RenderVideoRequest) (string, er
 		req.StepParam.RenderWidth = req.PreviewWidth
 		req.StepParam.RenderHeight = req.PreviewHeight
 	} else {
-		preparedReq, err := prepareSubtitleRenderLayout(req, getResolution, convertToVertical)
+		preparedReq, err := prepareSubtitleRenderLayout(req, getResolution, func(input, output, major, minor string) error {
+			return convertToVerticalProgress(ctx, input, output, major, minor, stepParam.TaskPtr)
+		})
 		if err != nil {
 			return "", fmt.Errorf("renderSubtitleFile prepare subtitle layout error: %w", err)
 		}
 		req = preparedReq
 	}
+	if req.NoSubtitle {
+		stepParam.TaskPtr.ReportProgress(types.TaskProgress{Phase: "preparing_render", Percent: 30, Message: "Preparing video encoding"})
+		codec, _ := probeVideoCodec(req.InputVideo)
+		videoDuration := probeMediaDuration(ctx, req.InputVideo)
+		args := buildNoSubtitleArgs(req, canCopyVideoStream(codec), videoDuration)
+		output, err := runFFmpegProgress(ctx, args, req.InputVideo, "rendering_video", "Encoding dubbed video", stepParam.TaskPtr, 35, 98)
+		if err != nil {
+			return "", fmt.Errorf("renderSubtitleFile ffmpeg error: %w, output: %s", err, string(output))
+		}
+		stepParam.TaskPtr.ReportProgress(types.TaskProgress{Phase: "collecting_outputs", Percent: 99, Message: "Encoding complete"})
+		return req.OutputFile, nil
+	}
+	stepParam.TaskPtr.ReportProgress(types.TaskProgress{Phase: "preparing_render", Percent: 30, Message: "正在准备字幕样式和视频编码"})
 	if err := validatePackagedSubtitleFonts(req.StepParam.SubtitleStyle); err != nil {
 		return "", fmt.Errorf("renderSubtitleFile subtitle fonts error: %w", err)
 	}
-	if err := srtToAss(req.SubtitleFile, assPath, req.Horizontal, req.StepParam); err != nil {
+	if req.SubtitleDocument != "" {
+		if err := CompileSubtitleDocument(req.SubtitleDocument, assPath, req.StepParam.SubtitleStyle); err != nil {
+			return "", fmt.Errorf("renderSubtitleFile compile subtitle document error: %w", err)
+		}
+	} else if err := srtToAss(req.SubtitleFile, assPath, req.Horizontal, req.StepParam); err != nil {
 		return "", fmt.Errorf("renderSubtitleFile srtToAss error: %w", err)
 	}
 	args, _ := buildEmbedSubtitleArgs(req)
-	cmd := exec.CommandContext(ctx, storage.FfmpegPath, args...)
-	output, err := cmd.CombinedOutput()
+	output, err := runFFmpegProgress(ctx, args, req.InputVideo, "rendering_video", "正在编码并合成字幕视频", stepParam.TaskPtr, 35, 98)
 	if err != nil {
 		return "", fmt.Errorf("renderSubtitleFile ffmpeg error: %w, output: %s", err, string(output))
 	}
@@ -145,6 +222,7 @@ func renderSubtitleFile(ctx context.Context, req RenderVideoRequest) (string, er
 			return "", fmt.Errorf("renderSubtitleFile preview alpha error: %w", err)
 		}
 	}
+	stepParam.TaskPtr.ReportProgress(types.TaskProgress{Phase: "collecting_outputs", Percent: 99, Message: "视频编码完成，正在整理输出文件"})
 	return req.OutputFile, nil
 }
 
@@ -195,19 +273,26 @@ func transparentSubtitlePreview(filename string, width, height int) error {
 	return closeErr
 }
 
+type subtitleFontEntry struct {
+	Family  string   `json:"family"`
+	File    string   `json:"file"`
+	SHA256  string   `json:"sha256"`
+	Scripts []string `json:"scripts"`
+}
+
 type subtitleFontManifest struct {
-	Version int `json:"version"`
-	Fonts   []struct {
-		Family string `json:"family"`
-		File   string `json:"file"`
-		SHA256 string `json:"sha256"`
-	} `json:"fonts"`
+	Version       int                 `json:"version"`
+	Fonts         []subtitleFontEntry `json:"fonts"`
+	FallbackFonts []subtitleFontEntry `json:"fallbackFonts"`
 }
 
 func validatePackagedSubtitleFonts(styleSet *subtitlestyle.StyleSet) error {
 	resourceRoot := strings.TrimSpace(os.Getenv("KRILLINAI_RESOURCE_ROOT"))
-	if resourceRoot == "" || styleSet == nil {
+	if resourceRoot == "" {
 		return nil
+	}
+	if styleSet == nil {
+		styleSet = subtitlestyle.DefaultStyleSet()
 	}
 	fontsDir := filepath.Join(resourceRoot, "fonts")
 	manifestPath := filepath.Join(fontsDir, "manifest.json")
@@ -219,11 +304,11 @@ func validatePackagedSubtitleFonts(styleSet *subtitlestyle.StyleSet) error {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return fmt.Errorf("creator subtitle font manifest invalid: %w", err)
 	}
-	if manifest.Version != 1 || len(manifest.Fonts) == 0 {
+	if (manifest.Version != 1 && manifest.Version != 2) || len(manifest.Fonts) == 0 || (manifest.Version == 2 && len(manifest.FallbackFonts) == 0) {
 		return fmt.Errorf("creator subtitle font manifest invalid")
 	}
 	available := make(map[string]bool, len(manifest.Fonts))
-	for _, font := range manifest.Fonts {
+	for _, font := range append(manifest.Fonts, manifest.FallbackFonts...) {
 		if strings.TrimSpace(font.Family) == "" || strings.TrimSpace(font.File) == "" || len(font.SHA256) != 64 {
 			return fmt.Errorf("creator subtitle font manifest contains an invalid entry")
 		}
@@ -235,6 +320,9 @@ func validatePackagedSubtitleFonts(styleSet *subtitlestyle.StyleSet) error {
 		actual := fmt.Sprintf("%x", sha256.Sum256(content))
 		if !strings.EqualFold(actual, font.SHA256) {
 			return fmt.Errorf("creator subtitle font hash mismatch: %s", font.File)
+		}
+		if available[font.Family] {
+			return fmt.Errorf("creator subtitle font alias duplicated: %s", font.Family)
 		}
 		available[font.Family] = true
 	}
