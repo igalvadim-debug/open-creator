@@ -1,7 +1,7 @@
 import { request as httpsRequest } from 'node:https';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { safePublicRequestId, sanitizePublicErrorFacts, type PublicErrorFacts } from '@opencreator/protocol';
-import { publicFactsFromHttpResponse } from '../creator/public-error-facts.js';
+import { publicFactsFromHttpResponse, transportErrorKind } from '../creator/public-error-facts.js';
 
 export async function fetchCreatorService(input: {
   endpoint: URL;
@@ -10,6 +10,7 @@ export async function fetchCreatorService(input: {
   body?: string | Buffer;
   proxy?: string;
   signal: AbortSignal;
+  redirect?: 'manual';
   maxResponseBytes: number;
   fetchImpl?: typeof fetch;
 }): Promise<Response> {
@@ -22,7 +23,8 @@ export async function fetchCreatorService(input: {
         : typeof input.body === 'string'
           ? input.body
           : new Uint8Array(input.body),
-      signal: input.signal
+      signal: input.signal,
+      ...(input.redirect === undefined ? {} : { redirect: input.redirect })
     });
   }
 
@@ -60,22 +62,8 @@ export async function fetchCreatorService(input: {
   });
 }
 
-/**
- * Build an endpoint for a relative resource such as chat/completions.
- *
- * An empty base uses OpenAI, or LOCAL_LLM_BASE_URL (defaulting to localhost)
- * when local mode is enabled. A supplied URL already ending in the resource is
- * preserved; a root path receives /v1 before the resource.
- *
- * @throws {TypeError} If the selected base or resulting URL is invalid.
- */
 export function openAiCompatibleEndpoint(baseUrl: string, resource: string): URL {
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
-  // LOCAL-FIRST: пустой baseUrl в режиме OPENCREATOR_LOCAL=1 -> локальный llama-server :8484.
-  if (!trimmed && /^(1|true|yes)$/i.test(process.env.OPENCREATOR_LOCAL ?? '')) {
-    const local = process.env.LOCAL_LLM_BASE_URL ?? 'http://127.0.0.1:8484/v1';
-    return new URL(`${local.replace(/\/+$/, '')}/${resource}`);
-  }
   if (!trimmed) return new URL(`https://api.openai.com/v1/${resource}`);
   const base = new URL(trimmed);
   if (base.pathname.toLowerCase().endsWith(`/${resource.toLowerCase()}`)) return base;
@@ -131,16 +119,21 @@ export function creatorServiceFailureFacts(
   const root = isRecord(payload) ? payload : {};
   const data = isRecord(root.data) ? root.data : {};
   const detail = isRecord(root.error) ? root.error : isRecord(data.error) ? data.error : isRecord(root.data) ? data : root;
+  const transportKind = typeof detail.transportCode === 'string'
+    ? transportErrorKind(detail.transportCode)
+    : undefined;
   const code = detail.upstreamCode ?? detail.code ?? detail.error_code ?? detail.type
     ?? (options.httpStatus === undefined ? undefined : root.code ?? root.error_code);
   const message = detail.task_status_msg ?? detail.message ?? detail.error_msg ?? detail.msg
     ?? root.message ?? root.error_msg ?? (typeof root.error === 'string' ? root.error : undefined);
   const requestId = [detail.request_id, detail.requestId, root.request_id, root.requestId, options.requestId]
     .map(safePublicRequestId).find(candidate => candidate !== undefined);
+  const baseFacts = options.httpStatus === undefined
+    ? { kind: 'provider-failed' as const, ...(provider === undefined ? {} : { provider }) }
+    : publicFactsFromHttpResponse(options.httpStatus, provider);
   return sanitizePublicErrorFacts({
-    ...(options.httpStatus === undefined
-      ? { kind: 'provider-failed' as const, ...(provider === undefined ? {} : { provider }) }
-      : publicFactsFromHttpResponse(options.httpStatus, provider)),
+    ...baseFacts,
+    ...(transportKind === undefined ? {} : { kind: transportKind }),
     upstreamCode: typeof code === 'number' && Number.isSafeInteger(code) ? String(code)
       : typeof code === 'string' ? code : undefined,
     upstreamMessage: typeof message === 'string' ? message : undefined,
