@@ -47,7 +47,6 @@ import type {
 
 registerPrivilegedSchemes();
 app.setName('OpenCreator');
-app.commandLine.appendSwitch('lang', 'zh-CN');
 const APP_ENTRY_AT = Date.now();
 const DEVELOPMENT =
   process.env.OPENCREATOR_DESKTOP_DEV === '1' || !app.isPackaged;
@@ -137,8 +136,6 @@ async function launchDesktop(): Promise<void> {
     ?? (development
       ? join(appRoot, '.pack', 'codex-runtime')
       : join(process.resourcesPath, 'codex-runtime'));
-  const stickmanRuntimeRoot = process.env.OPENCREATOR_STICKMAN_RUNTIME_ROOT
-    ?? join(dataDir, 'creator-runtime', 'stickman');
 
   logger.info('OpenCreator Desktop starting', {
     development,
@@ -156,7 +153,7 @@ async function launchDesktop(): Promise<void> {
     dataDir,
     codexRuntimeRoot,
     creatorRuntimeRoot,
-    stickmanRuntimeRoot,
+    creatorPresetAssetsRoot: development ? undefined : join(webRoot, 'creator-presets'),
     defaultProjectRoot,
     development
   });
@@ -177,8 +174,12 @@ async function launchDesktop(): Promise<void> {
     appVersion: app.getVersion(),
     isOfficialBuild: app.isPackaged && readOfficialBuildMarker(process.resourcesPath),
     isWindowActive: () => windowManager?.isActive() === true,
+    getDaemonConnection: () => daemon.currentConnection,
     fetchImpl: fetchDesktopRequest,
     endpointOverride: process.env.OPENCREATOR_TELEMETRY_URL
+  });
+  daemon.on('connection', connection => {
+    if (connection !== null) void telemetry.setEnabled(settings.read().telemetryEnabled);
   });
   const navigate = (route: string) => {
     if (!workspaceLoaded) {
@@ -453,7 +454,7 @@ function registerIpcHandlers(input: {
         ? {}
         : { telemetryEnabled: value.telemetryEnabled })
     });
-    if (value.telemetryEnabled === true) void input.telemetry.enable();
+    if (value.telemetryEnabled !== undefined) void input.telemetry.setEnabled(value.telemetryEnabled);
     return {
       closeBehavior: updated.closeBehavior,
       telemetryEnabled: updated.telemetryEnabled
