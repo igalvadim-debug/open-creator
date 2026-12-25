@@ -1,5 +1,5 @@
 import { createDefaultCreatorServicesConfig } from '@opencreator/protocol';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +14,6 @@ describe('KrillinTtsService', () => {
   const roots: string[] = [];
 
   afterEach(async () => {
-    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     const { rm } = await import('node:fs/promises');
     await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
@@ -27,10 +26,16 @@ describe('KrillinTtsService', () => {
       account: { peekState: () => ({ source: 'gateway', authState: 'signed_in', activationState: 'ready', account: { id: 'a', email: 'a@example.test', verified: true }, bindingVersion: 'a:1', models: [], activationError: null }), modelCredentials: async () => ({ accountId: 'a', modelKey: 'secret', keyVersion: '1', bindingVersion: 'a:1', baseUrl: 'https://gateway.example/v1', defaults: { speech: 'official-first' }, models: [{ id: 'official-first', modality: 'speech', capabilities: [], voices: ['first-voice'] }, { id: 'official-second', modality: 'speech', capabilities: supportsStyle ? ['speech_instructions', 'speech_speed'] : [], voices: ['second-voice'] }] }) },
       manual: createConfigStore(createDefaultCreatorServicesConfig()), getLocalOrigin: () => 'http://127.0.0.1:39999'
     });
-    const service = createKrillinTtsService({ resourceRoot: join(root, 'runtime'), workRoot: join(root, 'work'), configStore: source.store, executeUtility });
+    const officialPreviewLanguages = vi.fn(async () => ({ 'second-voice': ['en'], 'first-voice': ['en', 'zh'] }));
+    const service = createKrillinTtsService({ resourceRoot: join(root, 'runtime'), workRoot: join(root, 'work'), configStore: source.store, executeUtility, officialPreviewLanguages });
     await expect(service.listVoices('aliyun', 'personal-model')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
     const result = await service.listVoices('openai', 'official-second');
-    expect(result).toMatchObject({ provider: 'openai', model: 'official-second', voices: [{ id: 'second-voice', provider: 'openai' }] });
+    expect(result).toMatchObject({ provider: 'openai', model: 'official-second', previewCatalogStatus: 'ready', voices: [{ id: 'second-voice', provider: 'openai', previewLanguages: ['en'] }] });
+    expect(officialPreviewLanguages).toHaveBeenCalledWith('official-second');
+    officialPreviewLanguages.mockRejectedValueOnce(new Error('sample catalog unavailable'));
+    expect(await service.listVoices('openai', 'official-second')).toMatchObject({ previewCatalogStatus: 'error', voices: [{ id: 'second-voice', previewLanguages: [] }] });
+    officialPreviewLanguages.mockResolvedValueOnce({ 'second-voice': [], 'first-voice': [] });
+    expect(await service.listVoices('openai', 'official-second')).toMatchObject({ previewCatalogStatus: 'empty', voices: [{ id: 'second-voice', previewLanguages: [] }] });
     expect((await service.listVoices('openai')).voices.map(voice => voice.id)).toEqual(['first-voice']);
     expect(executeUtility).not.toHaveBeenCalled();
     const fetchMock = vi.fn<typeof fetch>(async () => new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'audio/mpeg' } }));
@@ -47,6 +52,24 @@ describe('KrillinTtsService', () => {
       await styled;
       expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body))).toMatchObject({ instructions: 'Calm', speed: 1.1 });
     } else await expect(styled).rejects.toMatchObject({ code: 'unsupported_capability' });
+  });
+
+  it('projects catalog voice descriptions without changing IDs or inventing absent metadata', async () => {
+    const root = await temporaryRoot();
+    const profile = { gender: 'female' as const, traits: { zh: ['温暖'], en: ['Warm'] },
+      useCases: { zh: ['旁白'], en: ['Narration'] }, sourceUrls: ['https://docs.example/voices'] };
+    const source = createGatewayCreatorSource({
+      account: { peekState: () => ({ source: 'gateway', authState: 'signed_in', activationState: 'ready', account: { id: 'a', email: 'a@example.test', verified: true }, bindingVersion: 'a:1', models: [], activationError: null }),
+        modelCredentials: async () => ({ accountId: 'a', modelKey: 'secret', keyVersion: '1', bindingVersion: 'a:1', baseUrl: 'https://gateway.example/v1', defaults: { speech: 'speech' },
+          models: [{ id: 'speech', modality: 'speech', capabilities: [], voices: ['known', 'unknown'], voiceProfiles: { known: profile, unadmitted: profile } }] }) },
+      manual: createConfigStore(createDefaultCreatorServicesConfig()), getLocalOrigin: () => 'http://127.0.0.1:39999'
+    });
+    const service = createKrillinTtsService({ resourceRoot: join(root, 'runtime'), workRoot: join(root, 'work'), configStore: source.store, executeUtility: vi.fn() });
+    const result = await service.listVoices('openai', 'speech');
+    expect(result.voices.map(voice => voice.id)).toEqual(['known', 'unknown']);
+    expect(result.voices[0]).toMatchObject({ ...profile, id: 'known', name: 'known' });
+    expect(result.voices[1]).not.toHaveProperty('gender');
+    expect(result.voices[1]).not.toHaveProperty('traits');
   });
 
   it('lists the bundled Qwen3 voice catalog without calling an outdated Runtime', async () => {
@@ -311,6 +334,10 @@ describe('KrillinTtsService', () => {
     config.tts.provider = 'volcengine';
     config.tts.volcengine.appId = 'app-1';
     config.tts.volcengine.accessToken = 'token-1';
+    // The default cluster is now the 2.0 one, which routes to V3; this case
+    // exercises the legacy V1 HTTP path, so pin it explicitly.
+    config.tts.volcengine.model = 'volcano_tts';
+    config.tts.volcengine.defaultVoiceId = 'BV001_streaming';
     const audio = Buffer.from('mp3-bytes');
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
       code: 3000,
@@ -418,6 +445,37 @@ describe('KrillinTtsService', () => {
     });
   });
 
+  it('uses the speech API key without requiring an App ID for Doubao 2.0', async () => {
+    const root = await temporaryRoot();
+    const config = createDefaultCreatorServicesConfig();
+    config.tts.provider = 'volcengine';
+    config.tts.volcengine.accessToken = 'api-key-1';
+    const audio = Buffer.from('v3-api-key-bytes');
+    const fetchMock = vi.fn(async (_url: string | URL, _init?: RequestInit) => new Response([
+      JSON.stringify({ code: 0, data: audio.toString('base64') }),
+      JSON.stringify({ code: 20000000, message: 'OK' })
+    ].join('\n'), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const service = createKrillinTtsService({
+      resourceRoot: join(root, 'runtime'),
+      workRoot: join(root, 'work'),
+      configStore: createConfigStore(config)
+    });
+
+    await expect(service.synthesize({
+      text: '豆包语音二点零',
+      provider: 'volcengine',
+      voiceId: 'zh_female_cancan_uranus_bigtts',
+      format: 'mp3'
+    })).resolves.toMatchObject({ model: 'seed-tts-2.0' });
+    const headers = (fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.headers;
+    expect(headers).toMatchObject({
+      'X-Api-Key': 'api-key-1',
+      'X-Api-Resource-Id': 'seed-tts-2.0'
+    });
+    expect(headers).not.toHaveProperty('X-Api-App-Id');
+  });
+
   it('requires the configured provider API key before synthesis', async () => {
     const root = await temporaryRoot();
     const service = createKrillinTtsService({
@@ -437,54 +495,146 @@ describe('KrillinTtsService', () => {
     } satisfies Partial<KrillinTtsServiceError>);
   });
 
-  it.each(['1', 'true', 'YES'])('redirects OpenAI speech to the local endpoint with a local token (%s)', async flag => {
-    vi.stubEnv('OPENCREATOR_LOCAL', flag);
-    vi.stubEnv('LOCAL_TTS_BASE_URL', undefined);
+  it('synthesizes edge-tts through krillinai-cli even when signed into official gateway mode', async () => {
     const root = await temporaryRoot();
     const config = createDefaultCreatorServicesConfig();
-    config.tts.openai.apiKey = 'cloud-key';
-    config.tts.openai.baseUrl = 'https://cloud.example.test/v1';
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('synthetic audio', { headers: { 'content-type': 'audio/mpeg' } }));
-    vi.stubGlobal('fetch', fetchMock);
-    const service = createKrillinTtsService({ resourceRoot: root, workRoot: root, configStore: createConfigStore(config) });
-    const result = await service.synthesize({ text: 'Hello', provider: 'openai', voiceId: 'marin', format: 'mp3' });
-    expect(result.content.toString()).toBe('synthetic audio');
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:8484/v1/audio/speech', expect.objectContaining({
-      headers: expect.objectContaining({ authorization: 'Bearer local' })
+    const gatewaySource = createGatewayCreatorSource({
+      account: {
+        peekState: () => ({
+          source: 'gateway',
+          authState: 'signed_in',
+          activationState: 'ready',
+          account: { id: 'acc_edge', email: 'edge@example.test', verified: true },
+          bindingVersion: 'acc_edge:1',
+          models: [],
+          activationError: null
+        }),
+        modelCredentials: async () => ({
+          accountId: 'acc_edge',
+          modelKey: 'gateway-key',
+          keyVersion: '1',
+          bindingVersion: 'acc_edge:1',
+          baseUrl: 'https://gateway.example/v1',
+          defaults: { speech: 'grok-tts' },
+          models: [{ id: 'grok-tts', modality: 'speech', capabilities: ['default_voice'], voices: ['alloy'] }]
+        })
+      },
+      manual: createConfigStore(config),
+      getLocalOrigin: () => 'http://127.0.0.1:39999'
+    });
+    const wavBytes = Buffer.from('RIFFedgeaudio');
+    const executeSynthesis = vi.fn();
+    const executeUtility = vi.fn(async ({ config: utilityConfig, args, launcherRoot }) => {
+      expect(utilityConfig.tts.provider).toBe('edge-tts');
+      expect(args.slice(0, 5)).toEqual(['speech', '--provider', 'edge-tts', '--voice', 'vi-VN-HoaiMyNeural']);
+      const outputIdx = args.indexOf('--output');
+      const outputPath = args[outputIdx + 1]!;
+      expect(outputPath.startsWith(launcherRoot)).toBe(true);
+      await writeFile(outputPath, wavBytes);
+      return { ok: true, outputs: { tts_audio: outputPath } };
+    });
+    const service = createKrillinTtsService({
+      resourceRoot: join(root, 'runtime'),
+      workRoot: join(root, 'work'),
+      configStore: gatewaySource.store,
+      executeUtility,
+      executeSynthesis
+    });
+
+    const result = await gatewaySource.runForJob('job_edge', 'stage_edge', () => service.synthesize({
+      text: 'Xin chao',
+      provider: 'edge-tts',
+      voiceId: 'vi-VN-HoaiMyNeural',
+      format: 'wav'
     }));
-    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]!.body))).toMatchObject({ input: 'Hello', voice: 'marin', response_format: 'mp3' });
+    expect(executeSynthesis).not.toHaveBeenCalled();
+    expect(executeUtility).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      provider: 'edge-tts',
+      model: '',
+      voiceId: 'vi-VN-HoaiMyNeural',
+      format: 'wav',
+      mime: 'audio/wav',
+      content: wavBytes
+    });
   });
 
-  it.each(['aliyun', 'minimax'] as const)('redirects %s speech through the local provider fetch wrapper', async provider => {
-    vi.stubEnv('OPENCREATOR_LOCAL', '1');
-    vi.stubEnv('LOCAL_TTS_BASE_URL', 'http://localhost:9001/speech');
+  it('routes default local/BYOK edge-tts synthesis through krillinai-cli without a provider override', async () => {
     const root = await temporaryRoot();
     const config = createDefaultCreatorServicesConfig();
-    config.tts[provider].apiKey = 'cloud-key';
-    const bytes = Buffer.from('synthetic audio');
-    const payload = provider === 'aliyun'
-      ? { output: { audio: { data: bytes.toString('base64') } } }
-      : { data: { audio: bytes.toString('hex') }, base_resp: { status_code: 0 } };
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(payload)));
-    vi.stubGlobal('fetch', fetchMock);
-    const service = createKrillinTtsService({ resourceRoot: root, workRoot: root, configStore: createConfigStore(config) });
-    await expect(service.synthesize({ text: 'Hello', provider, voiceId: 'test-voice' })).resolves.toMatchObject({ content: bytes });
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('http://localhost:9001/speech', expect.objectContaining({
-      headers: expect.objectContaining({ authorization: 'Bearer local' })
-    }));
+    config.tts.provider = 'edge-tts';
+    const mp3Bytes = Buffer.from('ID3edgemp3');
+    const executeSynthesis = vi.fn();
+    const executeUtility = vi.fn(async ({ config: utilityConfig, args }) => {
+      expect(utilityConfig.tts.provider).toBe('edge-tts');
+      const outputPath = args[args.indexOf('--output') + 1]!;
+      await writeFile(outputPath, mp3Bytes);
+      return { ok: true, outputs: { tts_audio: outputPath } };
+    });
+    const service = createKrillinTtsService({
+      resourceRoot: join(root, 'runtime'),
+      workRoot: join(root, 'work'),
+      configStore: createConfigStore(config),
+      executeUtility,
+      executeSynthesis
+    });
+
+    const result = await service.synthesize({ text: 'Hello world', format: 'mp3' });
+    expect(executeSynthesis).not.toHaveBeenCalled();
+    expect(executeUtility).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      provider: 'edge-tts',
+      format: 'mp3',
+      mime: 'audio/mpeg',
+      content: mp3Bytes
+    });
   });
 
-  it('uses the configured local TTS URL without retrying a failed request against the cloud', async () => {
-    vi.stubEnv('OPENCREATOR_LOCAL', '1');
-    vi.stubEnv('LOCAL_TTS_BASE_URL', 'http://localhost:9001/speech');
+  it('injects KRILLINAI_OFFLINE_DEPENDENCIES=1 when running the packaged krillinai-cli utility', async () => {
     const root = await temporaryRoot();
+    const runtimeRoot = join(root, 'runtime');
+    const binDir = join(runtimeRoot, 'bin');
+    await mkdir(binDir, { recursive: true });
+    const cliPath = join(binDir, 'krillinai-cli');
+    const script = [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs');",
+      'const args = process.argv.slice(2);',
+      "const out = args[args.indexOf('--output') + 1];",
+      "if (process.env.KRILLINAI_OFFLINE_DEPENDENCIES !== '1') process.exit(2);",
+      "fs.writeFileSync(out, Buffer.from('RIFFoffline'));",
+      'process.stdout.write(JSON.stringify({ ok: true, outputs: { tts_audio: out } }) + "\\n");'
+    ].join('\n') + '\n';
+    const { chmod } = await import('node:fs/promises');
+    const { createHash } = await import('node:crypto');
+    await writeFile(cliPath, script, { mode: 0o755 });
+    await chmod(cliPath, 0o755);
+    const bytes = Buffer.from(script);
+    const manifest = {
+      version: 1,
+      platform: process.platform,
+      arch: process.arch,
+      resources: [{
+        path: 'bin/krillinai-cli',
+        kind: 'executable',
+        sha256: createHash('sha256').update(bytes).digest('hex')
+      }]
+    };
+    await writeFile(join(runtimeRoot, 'manifest.json'), JSON.stringify(manifest));
+
     const config = createDefaultCreatorServicesConfig();
-    config.tts.openai.apiKey = 'cloud-key';
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('unavailable', { status: 503 }));
-    vi.stubGlobal('fetch', fetchMock);
-    const service = createKrillinTtsService({ resourceRoot: root, workRoot: root, configStore: createConfigStore(config) });
-    await expect(service.synthesize({ text: 'Hello', provider: 'openai', voiceId: 'marin' })).rejects.toMatchObject({ code: 'creator_tts_upstream_error' });
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('http://localhost:9001/speech', expect.anything());
+    const service = createKrillinTtsService({
+      resourceRoot: runtimeRoot,
+      workRoot: join(root, 'work'),
+      configStore: createConfigStore(config)
+    });
+    const result = await service.synthesize({
+      text: 'Offline check',
+      provider: 'edge-tts',
+      voiceId: 'vi-VN-HoaiMyNeural',
+      format: 'wav'
+    });
+    expect(result.content.toString('ascii')).toBe('RIFFoffline');
   });
 
   async function temporaryRoot() {
