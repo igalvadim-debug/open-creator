@@ -16,9 +16,10 @@ type RenderRequest struct {
 	Video               string
 	SourceURL           string
 	MediaWorkdir        string
-	ReportProgress      func(string, int, string)
+	ReportProgress      ProgressReporter
 	Audio               string
 	Subtitle            string
+	SubtitleDocument    string
 	Horizontal          bool
 	Dubbed              bool
 	MajorTitle          string
@@ -29,9 +30,11 @@ type RenderRequest struct {
 	PreviewHeight       int
 	MixedTargetSubtitle string
 	TargetOnly          bool
+	NoSubtitle          bool
 }
 
 func Render(ctx context.Context, svc StageService, req RenderRequest) (Response, error) {
+	req.ReportProgress = monotonicProgress(req.ReportProgress)
 	manifest, err := renderManifest(req)
 	if err != nil {
 		return renderFailureResponse(req, nil, ErrorKindInternal, "load_manifest_failed", err), err
@@ -51,7 +54,12 @@ func Render(ctx context.Context, svc StageService, req RenderRequest) (Response,
 			return failRenderStage(req, manifest, renderStage(req), "prepare_media_for_render_failed", err)
 		}
 	}
-	subtitle := renderSubtitle(req, manifest)
+	subtitle := ""
+	subtitleDocument := ""
+	if !req.NoSubtitle {
+		subtitle = renderSubtitle(req, manifest)
+		subtitleDocument = req.SubtitleDocument
+	}
 	output := renderOutput(req)
 	stepParam := &types.SubtitleTaskStepParam{
 		TaskId:                  req.TaskID,
@@ -68,30 +76,35 @@ func Render(ctx context.Context, svc StageService, req RenderRequest) (Response,
 	if req.LineMode == LineModeBilingualTargetBottom {
 		stepParam.SubtitleResultType = types.SubtitleResultTypeBilingualTranslationOnBottom
 	}
-	if req.MixedTargetSubtitle != "" {
-		normalized := filepath.Join(req.Workdir, "render_subtitles.srt")
-		err = normalizeMixedRenderSRT(subtitle, req.MixedTargetSubtitle, normalized, req.LineMode, req.TargetOnly)
-		if err != nil {
-			return failRenderStage(req, manifest, renderStage(req), "subtitle_roles_invalid", err)
+	if !req.NoSubtitle {
+		if req.MixedTargetSubtitle != "" {
+			normalized := filepath.Join(req.Workdir, "render_subtitles.srt")
+			err = normalizeMixedRenderSRT(subtitle, req.MixedTargetSubtitle, normalized, req.LineMode, req.TargetOnly)
+			if err != nil {
+				return failRenderStage(req, manifest, renderStage(req), "subtitle_roles_invalid", err)
+			}
+			subtitle = normalized
+		} else if req.TargetOnly {
+			normalized := filepath.Join(req.Workdir, "render_subtitles.srt")
+			if err = ExtractTargetSRT(subtitle, normalized, req.LineMode); err != nil {
+				return failRenderStage(req, manifest, renderStage(req), "subtitle_roles_invalid", err)
+			}
+			subtitle = normalized
 		}
-		subtitle = normalized
-	} else if req.TargetOnly {
-		normalized := filepath.Join(req.Workdir, "render_subtitles.srt")
-		if err = ExtractTargetSRT(subtitle, normalized, req.LineMode); err != nil {
-			return failRenderStage(req, manifest, renderStage(req), "subtitle_roles_invalid", err)
-		}
-		subtitle = normalized
 	}
+	forwardTaskProgress(stepParam.TaskPtr, req.ReportProgress, nil)
 	rendered, err := svc.RenderVideo(ctx, service.RenderVideoRequest{
-		Workdir:       req.Workdir,
-		InputVideo:    inputVideo,
-		AudioFile:     req.Audio,
-		SubtitleFile:  subtitle,
-		OutputFile:    output,
-		Horizontal:    req.Horizontal,
-		StepParam:     stepParam,
-		PreviewWidth:  req.PreviewWidth,
-		PreviewHeight: req.PreviewHeight,
+		Workdir:          req.Workdir,
+		InputVideo:       inputVideo,
+		AudioFile:        req.Audio,
+		SubtitleFile:     subtitle,
+		SubtitleDocument: subtitleDocument,
+		OutputFile:       output,
+		Horizontal:       req.Horizontal,
+		NoSubtitle:       req.NoSubtitle,
+		StepParam:        stepParam,
+		PreviewWidth:     req.PreviewWidth,
+		PreviewHeight:    req.PreviewHeight,
 	})
 	if err != nil {
 		return failRenderStage(req, manifest, renderStage(req), "render_video_failed", err)
