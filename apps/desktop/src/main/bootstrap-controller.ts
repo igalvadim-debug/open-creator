@@ -47,10 +47,11 @@ export class BootstrapController extends EventEmitter<BootstrapControllerEvents>
     logger: DesktopLogger;
     daemonEntryPath: string;
     appHome: string;
+    appVersion?: string;
     dataDir: string;
     codexRuntimeRoot: string;
     creatorRuntimeRoot: string;
-    stickmanRuntimeRoot: string;
+    creatorPresetAssetsRoot?: string;
     defaultProjectRoot: string;
     development: boolean;
     probeHealth?(connection: DaemonConnection): Promise<boolean>;
@@ -391,14 +392,16 @@ export class BootstrapController extends EventEmitter<BootstrapControllerEvents>
       entryPath: this.input.daemonEntryPath,
       cwd: environment.defaultCwd,
       env: environment.env,
+      telemetryEnabled: this.input.settings.read().telemetryEnabled,
       appHome: this.input.appHome,
+      ...(this.input.appVersion === undefined ? {} : { appVersion: this.input.appVersion }),
       codexBin: environment.codexBin,
       codexHome: environment.codexHome,
       codexVersion: environment.version,
       codexCommit: environment.commit,
       dataDir: this.input.dataDir,
       creatorRuntimeRoot: this.input.creatorRuntimeRoot,
-      stickmanRuntimeRoot: this.input.stickmanRuntimeRoot,
+      creatorPresetAssetsRoot: this.input.creatorPresetAssetsRoot,
       codexRuntimeRoot: this.input.codexRuntimeRoot,
       codexRuntimeMode: environment.source,
       defaultCwd: environment.defaultCwd,

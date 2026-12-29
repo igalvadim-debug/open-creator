@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -7,7 +9,7 @@ import {
   createYtDlpUpdateManager,
   type YtDlpUpdateManager
 } from '../../src/creator/yt-dlp/update-manager.js';
-import type { YtDlpRuntime } from '../../src/creator/yt-dlp/runtime.js';
+import { createYtDlpRuntimeScope, type YtDlpRuntime } from '../../src/creator/yt-dlp/runtime.js';
 
 const BUNDLED_VERSION = '2026.08.29.232711';
 const LATEST_VERSION = '2026.08.31.120000';
@@ -99,6 +101,103 @@ describe('yt-dlp update manager', () => {
     );
     expect(restored.getRuntime().prefixArgs.slice(1)).toEqual(['--plugin-dirs', join(root, 'plugins')]);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not remove the managed script already selected by a task, even after activating another version', async () => {
+    root = await mkdtemp(join(tmpdir(), 'creator-yt-dlp-update-'));
+    const updatesRoot = join(root, 'updates');
+    const bundled = await createBundledRuntime(root);
+    const first = releaseFixture(LATEST_VERSION);
+    const second = releaseFixture('2026.09.01.120000');
+    let upstream = releaseFetch(first);
+    const fetchImpl: typeof fetch = (...args) => upstream(...args);
+    const manager = await createManager(updatesRoot, bundled, fetchImpl);
+    await manager.update();
+    const scope = createYtDlpRuntimeScope(() => manager.getRuntime());
+    const oldScript = manager.getRuntime().script!;
+    upstream = releaseFetch(second);
+
+    await scope.run(async () => {
+      const runningTask = scope.getRuntime();
+      await manager.update();
+      expect(scope.getRuntime()).toBe(runningTask);
+      expect(await readFile(oldScript)).toEqual(first.content);
+    });
+
+    expect(scope.run(() => scope.getRuntime()?.version)).toBe(second.version);
+    manager.close();
+
+    const restarted = await createManager(updatesRoot, bundled, fetchImpl);
+    expect(restarted.getRuntime().version).toBe(second.version);
+    await expect(stat(oldScript)).rejects.toMatchObject({ code: 'ENOENT' });
+    restarted.close();
+  });
+
+  it.each([
+    {
+      bundledVersion: '2026.08.30.000000',
+      source: 'managed',
+      currentVersion: LATEST_VERSION
+    },
+    {
+      bundledVersion: LATEST_VERSION,
+      source: 'bundled',
+      currentVersion: LATEST_VERSION
+    },
+    {
+      bundledVersion: '2026.09.01.000000',
+      source: 'bundled',
+      currentVersion: '2026.09.01.000000'
+    }
+  ])('selects the newest installed runtime after upgrading the bundle to $bundledVersion', async ({
+    bundledVersion,
+    source,
+    currentVersion
+  }) => {
+    root = await mkdtemp(join(tmpdir(), 'creator-yt-dlp-update-'));
+    const updatesRoot = join(root, 'updates');
+    const fetchImpl = releaseFetch(releaseFixture(LATEST_VERSION));
+    const original = await createManager(
+      updatesRoot,
+      await createBundledRuntime(root),
+      fetchImpl
+    );
+    await original.update();
+    original.close();
+
+    const bundledRuntime = await createBundledRuntime(root, bundledVersion);
+    const manager = await createManager(updatesRoot, bundledRuntime, fetchImpl);
+    const expectedStatus = {
+      source,
+      currentVersion,
+      bundledVersion,
+      updateAvailable: false,
+      installedAt: source === 'managed' ? '2026-08-31T00:00:00.000Z' : null
+    };
+    const expectedScript = source === 'bundled'
+      ? bundledRuntime.script
+      : join(updatesRoot, 'versions', LATEST_VERSION, 'yt-dlp');
+
+    expect(manager.status()).toMatchObject(expectedStatus);
+    expect(manager.getRuntime()).toMatchObject({
+      version: currentVersion,
+      script: expectedScript,
+      prefixArgs: [expectedScript]
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    // An older upstream response must not download or activate a downgrade.
+    await manager.update();
+    expect(manager.status()).toMatchObject(expectedStatus);
+    expect(manager.getRuntime().script).toBe(expectedScript);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    manager.close();
+
+    const restarted = await createManager(updatesRoot, bundledRuntime, fetchImpl);
+    expect(restarted.status()).toMatchObject(expectedStatus);
+    expect(restarted.getRuntime().script).toBe(expectedScript);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    restarted.close();
   });
 
   it('follows trusted GitHub asset redirects before verifying the download', async () => {
@@ -236,14 +335,84 @@ describe('yt-dlp update manager', () => {
       code: 'creator_yt_dlp_update_check_failed'
     });
   });
+
+  it('routes release checks through proxy-aware official fetch when fetchImpl is omitted', async () => {
+    root = await mkdtemp(join(tmpdir(), 'creator-yt-dlp-proxy-'));
+    const bundledRuntime = await createBundledRuntime(root);
+    const connectTargets: string[] = [];
+    const proxyServer = createHttpServer();
+    proxyServer.on('connect', (req, socket) => {
+      connectTargets.push(req.url ?? '');
+      socket.end('HTTP/1.1 502 Proxy Mock\r\n\r\n');
+    });
+    await new Promise<void>(resolve => proxyServer.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxyServer.address() as AddressInfo).port;
+    const manager = await createYtDlpUpdateManager({
+      root: join(root, 'updates'),
+      bundledRuntime,
+      readProxy: async () => `http://127.0.0.1:${proxyPort}`
+    });
+    try {
+      await expect(manager.check({ force: true })).rejects.toMatchObject({
+        code: 'creator_yt_dlp_update_check_failed'
+      });
+      expect(connectTargets).toContain('api.github.com:443');
+    } finally {
+      manager.close();
+      proxyServer.closeAllConnections();
+      await new Promise<void>(resolve => proxyServer.close(() => resolve()));
+    }
+  });
+
+  it('respects CHECK_INTERVAL_MS when update({ force: false }) is called while manual update() still forces a check', async () => {
+    root = await mkdtemp(join(tmpdir(), 'creator-yt-dlp-update-throttle-'));
+    const bundledRuntime = await createBundledRuntime(root);
+    const release = releaseFixture(LATEST_VERSION);
+    const fetchImpl = releaseFetch(release);
+    let now = new Date('2026-08-31T00:00:00.000Z');
+    const manager = await createYtDlpUpdateManager({
+      root: join(root, 'updates'),
+      bundledRuntime,
+      readProxy: async () => '',
+      fetchImpl,
+      now: () => now
+    });
+
+    // First startup update({ force: false }): checkDue is true -> fetches release + asset (2 calls).
+    await manager.update({ force: false });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(manager.status()).toMatchObject({
+      source: 'managed',
+      currentVersion: LATEST_VERSION,
+      checkDue: false
+    });
+
+    // Second startup update({ force: false }) within CHECK_INTERVAL_MS -> zero network calls.
+    now = new Date('2026-09-02T00:00:00.000Z');
+    await manager.update({ force: false });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    // Manual update() (defaults to force: true) still queries GitHub release API immediately.
+    await manager.update();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+
+    // After CHECK_INTERVAL_MS elapses, update({ force: false }) checks again.
+    now = new Date('2026-09-10T00:00:00.000Z');
+    await manager.update({ force: false });
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    manager.close();
+  });
 });
 
-async function createBundledRuntime(base: string): Promise<YtDlpRuntime> {
+async function createBundledRuntime(
+  base: string,
+  version = BUNDLED_VERSION
+): Promise<YtDlpRuntime> {
   const script = join(base, 'bundled', 'yt-dlp.cjs');
   await mkdir(join(base, 'bundled'), { recursive: true });
-  await writeFile(script, versionScript(BUNDLED_VERSION));
+  await writeFile(script, versionScript(version));
   return {
-    version: BUNDLED_VERSION,
+    version,
     executable: process.execPath,
     prefixArgs: [script],
     env: {},

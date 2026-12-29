@@ -8,7 +8,7 @@ import { createDirectTransport } from '../../src/gateway/direct-transport.js';
 import { eightyEightImageRequest, eightyEightImageResult } from '../../src/gateway/eighty-eight-image.js';
 import { eightyEightVideoRequest } from '../../src/gateway/eighty-eight-video.js';
 import { eightyEightTranscriptionRequest } from '../../src/gateway/eighty-eight-audio.js';
-import { uploadSupplierMedia } from '../../src/gateway/supplier-media.js';
+import { downloadSupplierMedia, uploadSupplierMedia } from '../../src/gateway/supplier-media.js';
 import { responsesToChat, chatToResponses } from '../../src/gateway/chat-responses.js';
 
 const roots: string[] = [];
@@ -79,8 +79,8 @@ it('requires a reference for the Grok edit-only model', async () => {
   expect(await eightyEightImageRequest('images/edits', { model: model.id, prompt: 'edit', image: 'https://assets.88api.ai/ref.png' }, 'application/json', model)).toMatchObject({ resource: 'images/edits' });
 });
 
-it('uses scoped upload credentials with the documented SHA-256 encoding and reconciles existing objects', async () => {
-  const url = 'https://assets.88api.ai/media/ref.png'; const bytes = Buffer.from('image');
+it.each(['assets.88api.ai', 'assets.88api.net'])('uses scoped upload credentials and reconciles existing objects on %s', async host => {
+  const url = `https://${host}/media/ref.png`; const bytes = Buffer.from('image');
   const authorize = vi.fn(async () => Response.json({ url, upload_url: url, method: 'PUT', headers: { 'Content-Type': 'image/png', 'X-Media-Upload-Token': 'scoped-token' } }));
   const fetcher = vi.fn<typeof fetch>(async (_url, options) => options?.method === 'HEAD' ? new Response(null, { headers: { 'content-length': '5', 'content-type': 'image/png' } }) : new Response(null, { status: 409 }));
   expect(await uploadSupplierMedia(bytes, 'image/png', fetcher, authorize, AbortSignal.timeout(1000))).toBe(url);
@@ -88,6 +88,32 @@ it('uses scoped upload credentials with the documented SHA-256 encoding and reco
   const headers = new Headers(fetcher.mock.calls[0]?.[1]?.headers);
   expect(headers.get('authorization')).toBeNull(); expect(headers.get('x-media-upload-token')).toBe('scoped-token');
   expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['PUT', 'HEAD']);
+  expect(fetcher.mock.calls[1]?.[1]?.headers).toEqual({});
+  expect(fetcher.mock.calls.every(([, options]) => options?.redirect === 'error')).toBe(true);
+});
+
+it.each(['https://assets.88api.net.other.test/ref', 'https://store.vod-qcloud.com/ref',
+  'http://assets.88api.net/ref', 'https://user@assets.88api.net/ref', 'https://assets.88api.net:404/ref',
+  'https://assets.88api.ai/ref#fragment'])('rejects untrusted upload and result addresses before sending bytes to %s', async address => {
+  const url = 'https://assets.88api.ai/ref';
+  const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 201 }));
+  for (const field of ['upload_url', 'url']) {
+    const authorize = async () => Response.json({ url, upload_url: url, [field]: address, method: 'PUT',
+      headers: { 'Content-Type': 'image/png', 'X-Media-Upload-Token': 'scoped' } });
+    await expect(uploadSupplierMedia(Buffer.from('image'), 'image/png', fetcher, authorize, AbortSignal.timeout(1000)))
+      .rejects.toMatchObject({ code: 'unsupported_media_origin' });
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('downloads from the new asset host and checks every redirect without credentials', async () => {
+  const address = 'https://assets.88api.net/media/video.mp4';
+  const fetcher = vi.fn<typeof fetch>(async () => new Response('media'));
+  expect(await (await downloadSupplierMedia(fetcher, address, AbortSignal.timeout(1000))).text()).toBe('media');
+  expect(fetcher).toHaveBeenCalledWith(address, expect.objectContaining({ method: 'GET', redirect: 'manual', headers: {} }));
+  fetcher.mockResolvedValueOnce(Response.redirect('https://assets.88api.net.other.test/media'));
+  await expect(downloadSupplierMedia(fetcher, address, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'unsupported_media_origin' });
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 const videos = ['gemini-omni-flash', 'gemini-omni-flash-1.1', 'grok-imagine-video', 'grok-imagine-video-1.5', 'kling-3.0-turbo', 'minimax_h3', 'minimax-h3',
@@ -102,16 +128,17 @@ it.each(videos)('preserves the exact video model ID %s and advanced fields', asy
   expect(result[id.startsWith('grok-') ? 'aspect_ratio' : 'ratio']).toBe('16:9');
 });
 
-it('uploads video Data URIs once, uses Wan media fields and retains audio references', async () => {
+it.each(['assets.88api.ai', 'assets.88api.net'])('uploads video Data URIs once to %s, uses Wan media fields and retains audio references', async host => {
+  const ref = `https://${host}/ref.png`;
   const fetcher = vi.fn<typeof fetch>(async (url, options) => {
-    if (String(url).endsWith('/media/uploads')) return Response.json({ url: 'https://assets.88api.ai/ref.png', upload_url: 'https://assets.88api.ai/ref.png', method: 'PUT', headers: { 'Content-Type': 'image/png', 'X-Media-Upload-Token': 'upload' } });
+    if (String(url).endsWith('/media/uploads')) return Response.json({ url: ref, upload_url: ref, method: 'PUT', headers: { 'Content-Type': 'image/png', 'X-Media-Upload-Token': 'upload' } });
     if (options?.method === 'PUT') return new Response(null, { status: 201 });
     return Response.json({ id: 'task_test', status: 'queued' });
   });
   const f = await fixture(fetcher);
   const body = { model: 'wan3.0-video', prompt: 'test', duration: 2, image: 'data:image/png;base64,aW1hZ2U=' };
   await f.transport.request({ ...f.input, resource: 'video/jobs', body });
-  expect(JSON.parse(String(fetcher.mock.lastCall?.[1]?.body))).toMatchObject({ media: [{ type: 'first_frame', url: 'https://assets.88api.ai/ref.png' }] });
+  expect(JSON.parse(String(fetcher.mock.lastCall?.[1]?.body))).toMatchObject({ media: [{ type: 'first_frame', url: ref }] });
   expect(String(fetcher.mock.lastCall?.[1]?.body)).not.toContain('data:');
   await f.transport.request({ ...f.input, resource: 'video/jobs', body });
   expect(fetcher).toHaveBeenCalledTimes(3);
@@ -173,4 +200,55 @@ it('bridges a non-streaming model probe before submitting and replays the Respon
   await f.transport.request(request);
   expect(fetcher).toHaveBeenCalledOnce(); expect(fetcher.mock.lastCall?.[0]).toBe(`${baseUrl}/chat/completions`);
   expect(success).toHaveBeenCalledWith(model.id, 'text', 'responses');
+});
+
+async function chatToolCalls(frames: unknown[]) {
+  const bridge = responsesToChat({ model: 'gemini-3.7-flash', tools: [{ type: 'function', name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } }],
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'weather in Paris and London' }] }], stream: true });
+  const body = frames.map(p => `data: ${JSON.stringify(p)}\n\n`).join('') + 'data: [DONE]\n\n';
+  const response = await chatToResponses(new Response(body, { headers: { 'content-type': 'text/event-stream' } }), bridge.tools, 'gemini-3.7-flash');
+  const events = (await response.text()).split('\n\n').filter(Boolean).map(frame => JSON.parse(frame.split('\n').find(l => l.startsWith('data:'))!.slice(5)));
+  return events.at(-1).response.output.map((item: { call_id: string; name: string; arguments: string }) => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
+}
+
+it('keeps parallel Chat tool calls apart when the stream carries no index', async () => {
+  // Gemini's OpenAI-compatible endpoint sends every parallel call whole, in its own chunk, without an index.
+  expect(await chatToolCalls([
+    { choices: [{ delta: { tool_calls: [{ id: 'call_paris', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ id: 'call_london', type: 'function', function: { name: 'get_weather', arguments: '{"city":"London"}' } }] } }] },
+    { choices: [{ delta: {}, finish_reason: 'tool_calls' }] }
+  ])).toEqual([
+    { id: 'call_paris', name: 'get_weather', arguments: '{"city":"Paris"}' },
+    { id: 'call_london', name: 'get_weather', arguments: '{"city":"London"}' }
+  ]);
+});
+
+it('continues the last Chat tool call for argument fragments without an index', async () => {
+  expect(await chatToolCalls([
+    { choices: [{ delta: { tool_calls: [{ id: 'call_paris', type: 'function', function: { name: 'get_weather', arguments: '{"city":' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ id: 'call_paris', function: { arguments: '"Paris"}' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ id: 'call_london', type: 'function', function: { name: 'get_weather', arguments: '{"ci' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ function: { arguments: 'ty":"London"}' } }] }, finish_reason: 'tool_calls' }] }
+  ])).toEqual([
+    { id: 'call_paris', name: 'get_weather', arguments: '{"city":"Paris"}' },
+    { id: 'call_london', name: 'get_weather', arguments: '{"city":"London"}' }
+  ]);
+});
+
+it.each([false, true])('reassembles interleaved Chat tool calls with explicit indices: %s', async indexed => {
+  const calls = [
+    { index: 0, id: 'call_paris', function: { name: 'get_weather', arguments: '{"ci' } },
+    { index: 1, id: 'call_london', function: { name: 'get_weather', arguments: '{"ci' } },
+    { index: 0, id: 'call_paris', function: { arguments: 'ty":' } },
+    { index: 0, function: { arguments: '"Paris"}' } },
+    { index: 1, id: 'call_london', function: { arguments: 'ty":"London"}' } }
+  ];
+  const frames = calls.map(({ index, ...call }) => ({ choices: [{ delta: { tool_calls: [indexed ? { ...call, index } : call] } }] }));
+  expect(await chatToolCalls([
+    ...frames,
+    { choices: [{ delta: {}, finish_reason: 'tool_calls' }] }
+  ])).toEqual([
+    { id: 'call_paris', name: 'get_weather', arguments: '{"city":"Paris"}' },
+    { id: 'call_london', name: 'get_weather', arguments: '{"city":"London"}' }
+  ]);
 });
