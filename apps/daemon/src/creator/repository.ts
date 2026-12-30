@@ -31,13 +31,13 @@ import type {
 import { parseSrt } from './validators/srt.js';
 
 type RepositoryOptions = {
-  serviceBinding?(): CreatorServiceBinding;
+  serviceBinding?(templateId: string): CreatorServiceBinding;
   idFactory?(prefix: string): string;
   now?(): string;
 };
 
 export type CreatorServiceBinding = { source: 'manual' } | {
-  source: 'gateway'; accountId: string; bindingVersion: string; supplier?: string;
+  source: 'gateway'; accountId: string; bindingVersion: string | null; supplier?: string;
   models: Record<string, string>; capabilities: Record<string, string[]>;
 };
 
@@ -154,6 +154,8 @@ type CreateProviderRequestInput = {
 
 export type CreatorRepository = {
   getServiceBinding(jobId: string): CreatorServiceBinding;
+  finalizeServiceBinding(jobId: string, binding: CreatorServiceBinding): void;
+  bindManualJobToGateway(jobId: string, binding: Extract<CreatorServiceBinding, { source: 'gateway' }>): boolean;
   transaction<T>(operation: () => T): T;
   createJob(input: CreateJobInput): CreatorJob;
   getJob(id: string): CreatorJob | undefined;
@@ -187,6 +189,7 @@ export type CreatorRepository = {
     errorMessage?: string | null;
   }): void;
   listStageRuns(jobId: string): CreatorStageRun[];
+  listRecoveredInterruptedStageRuns?(): CreatorStageRun[];
   listDispatchableStageRuns(now: string, limit: number): CreatorStageRun[];
   claimStageRun(input: {
     id: string;
@@ -206,6 +209,10 @@ export type CreatorRepository = {
     remoteTaskId?: string | null;
     resultArtifactId?: string | null;
   }): CreatorProviderRequest;
+  bindTranscriptionRecovery(id: string, gateway: string): boolean;
+  markTranscriptionAccepted(id: string): void;
+  readTranscriptionRecovery(id: string): { accepted: boolean; replays: number; retryAt: number; manualRetryOf: string | null };
+  claimTranscriptionReplay(id: string, now: number, retryAt: number, limit: number, manualRetryOf?: string): boolean;
   listArtifacts(jobId: string): CreatorArtifact[];
   listActivities(jobId: string): CreatorActivity[];
   captureIssue(input: NormalizedCreatorIssueInput): OpenCreatorIssue;
@@ -246,7 +253,7 @@ export function createCreatorRepository(
   const now = options.now ?? (() => new Date().toISOString());
   repairLeadingResultSnapshotGaps(db);
   repairLegacyVerticalSubtitleArtifacts(db);
-  recoverInterruptedStageRuns(db, now());
+  const recoveredInterruptedStageIds = recoverInterruptedStageRuns(db, now());
   recoverInterruptedIssues(db, now(), idFactory);
 
   const getJob = (id: string): CreatorJob | undefined => {
@@ -462,7 +469,7 @@ export function createCreatorRepository(
     createJob(input: CreateJobInput): CreatorJob {
       const id = idFactory('creator_job');
       const timestamp = now();
-      const serviceBinding = options.serviceBinding?.() ?? { source: 'manual' as const };
+      const serviceBinding = options.serviceBinding?.(input.templateId) ?? { source: 'manual' as const };
       const state = serviceBinding.source === 'gateway'
         ? { ...input.state, officialModels: { ...serviceBinding.models, ...(isRecord(input.state.officialModels) ? input.state.officialModels : {}) } }
         : input.state;
@@ -496,6 +503,16 @@ export function createCreatorRepository(
       const row = db.prepare('SELECT service_binding_json FROM creator_jobs WHERE id = ?').get(jobId) as { service_binding_json: string } | undefined;
       if (!row) throw new Error('Creator job was not found');
       return JSON.parse(row.service_binding_json) as CreatorServiceBinding;
+    },
+    finalizeServiceBinding(jobId, binding) {
+      db.prepare(`UPDATE creator_jobs SET service_binding_json = ? WHERE id = ?
+        AND json_extract(service_binding_json, '$.source') = 'gateway'
+        AND json_type(service_binding_json, '$.bindingVersion') = 'null'`).run(JSON.stringify(binding), jobId);
+    },
+    bindManualJobToGateway(jobId, binding) {
+      return db.prepare(`UPDATE creator_jobs SET service_binding_json = ?
+        WHERE id = ? AND template_id = 'video-translation'
+        AND json_extract(service_binding_json, '$.source') = 'manual'`).run(JSON.stringify(binding), jobId).changes === 1;
     },
     getJobByCreationKey(creationKey: string): CreatorJob | undefined {
       const row = db.prepare(`
@@ -663,6 +680,12 @@ export function createCreatorRepository(
       );
     },
     listStageRuns,
+    listRecoveredInterruptedStageRuns() {
+      return recoveredInterruptedStageIds.flatMap(id => {
+        const stage = this.getStageRun(id);
+        return stage === undefined ? [] : [stage];
+      });
+    },
     listDispatchableStageRuns(timestamp: string, limit: number): CreatorStageRun[] {
       return (db.prepare(`
         SELECT id, job_id, stage_id, executor, status, dispatch_status,
@@ -759,6 +782,34 @@ export function createCreatorRepository(
       return row === undefined ? undefined : hydrateProviderRequest(row);
     },
     listProviderRequests,
+    bindTranscriptionRecovery(id, gateway) {
+      return db.prepare(`
+        UPDATE creator_provider_requests SET transcription_gateway = ?
+        WHERE id = ? AND (transcription_gateway IS NULL OR transcription_gateway = ?)
+      `).run(gateway, id, gateway).changes === 1;
+    },
+    markTranscriptionAccepted(id) {
+      db.prepare('UPDATE creator_provider_requests SET transcription_accepted = 1 WHERE id = ?').run(id);
+    },
+    readTranscriptionRecovery(id) {
+      const row = db.prepare(`
+        SELECT transcription_accepted AS accepted, transcription_replays AS replays, transcription_retry_at AS retryAt,
+               transcription_manual_retry_of AS manualRetryOf
+        FROM creator_provider_requests WHERE id = ?
+      `).get(id) as { accepted: number; replays: number; retryAt: number; manualRetryOf: string | null };
+      return { ...row, accepted: row.accepted === 1 };
+    },
+    claimTranscriptionReplay(id, now, retryAt, limit, manualRetryOf) {
+      return db.prepare(`
+        UPDATE creator_provider_requests
+        SET transcription_replays = transcription_replays + (transcription_replays < @limit),
+            transcription_retry_at = @retryAt,
+            transcription_manual_retry_of = CASE WHEN transcription_replays < @limit THEN transcription_manual_retry_of ELSE @manualRetryOf END
+        WHERE id = @id AND transcription_accepted = 0 AND transcription_retry_at <= @now
+          AND (transcription_replays < @limit OR (@manualRetryOf IS NOT NULL AND transcription_manual_retry_of IS NOT @manualRetryOf))
+          AND status NOT IN ('succeeded', 'canceled')
+      `).run({ retryAt, id, limit, now, manualRetryOf: manualRetryOf ?? null }).changes === 1;
+    },
     updateProviderRequest(providerInput): CreatorProviderRequest {
       const current = this.getProviderRequest(providerInput.id);
       if (current === undefined) throw new Error('Creator provider request not found');
@@ -1123,7 +1174,12 @@ function isUnknownRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function recoverInterruptedStageRuns(db: Database.Database, timestamp: string): void {
+function recoverInterruptedStageRuns(db: Database.Database, timestamp: string): string[] {
+  const affected = db.prepare(`
+    SELECT id FROM creator_stage_runs
+    WHERE status = 'running'
+    ORDER BY created_at ASC, rowid ASC
+  `).all() as Array<{ id: string }>;
   db.transaction(() => {
     const affectedJobs = db.prepare(`
       SELECT DISTINCT job_id
@@ -1151,6 +1207,7 @@ function recoverInterruptedStageRuns(db: Database.Database, timestamp: string): 
     `);
     for (const row of affectedJobs) updateJob.run(timestamp, row.job_id);
   })();
+  return affected.map(row => row.id);
 }
 
 function recoverInterruptedIssues(
