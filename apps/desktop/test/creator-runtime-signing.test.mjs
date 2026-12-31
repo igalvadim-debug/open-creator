@@ -10,13 +10,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { verifyCreatorRuntime } from '../scripts/creator-runtime-contract.mjs';
-import { verifyStickmanRuntime } from '../scripts/stickman-runtime-contract.mjs';
+import { verifyCreatorRuntimeBuild } from '../scripts/creator-runtime-build.mjs';
+import { createKrillinBuildFixture, runtimeBuildMetadata } from './helpers/krillinai-build.mjs';
 import {
   signDaemonRuntimeBundle,
   signCreatorRuntimeBundle,
-  signStickmanRuntimeBundle,
-  signRemotionComponent,
-  normalizeRemotionLibraryPaths,
   updateManifestHashes
 } from '../scripts/sign-creator-runtime-after-pack.mjs';
 
@@ -29,73 +27,6 @@ afterEach(() => {
 });
 
 describe('Creator Runtime Developer ID signing', () => {
-  it('binds relative Remotion libraries to their packaged loader directory', () => {
-    const fixture = createStickmanFixture();
-    const browser = fixture.binaryPaths[0];
-    const library = join(dirname(browser), 'libavdevice.dylib');
-    writeFileSync(library, 'library');
-    const runTool = vi.fn(() => `${browser}:\n\tlibavdevice.dylib (compatibility version 61.0.0, current version 61.3.100)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n\t@rpath/libother.dylib (compatibility version 1.0.0, current version 1.0.0)\n`);
-    normalizeRemotionLibraryPaths(browser, fixture.runtimeRoot, { runTool });
-    expect(runTool.mock.calls).toEqual([
-      ['otool', ['-L', browser]],
-      ['install_name_tool', ['-change', 'libavdevice.dylib', '@loader_path/libavdevice.dylib', browser]]
-    ]);
-  });
-
-  it('normalizes the install name of a bundled Remotion dynamic library', () => {
-    const fixture = createStickmanFixture();
-    const library = join(dirname(fixture.binaryPaths[0]), 'libavdevice.dylib');
-    writeFileSync(library, 'library');
-    const runTool = vi.fn(() => `${library}:\n\tlibavdevice.dylib (compatibility version 61.0.0, current version 61.3.100)\n`);
-    normalizeRemotionLibraryPaths(library, fixture.runtimeRoot, { runTool });
-    expect(runTool).toHaveBeenCalledWith('install_name_tool', ['-id', '@loader_path/libavdevice.dylib', library]);
-  });
-
-  it('rejects relative Remotion libraries missing from the bundle', () => {
-    const fixture = createStickmanFixture();
-    const runTool = vi.fn(() => '\tmissing.dylib (compatibility version 1.0.0, current version 1.0.0)\n');
-    expect(() => normalizeRemotionLibraryPaths(fixture.binaryPaths[0], fixture.runtimeRoot, { runTool })).toThrow('Remotion relative library is not bundled: missing.dylib');
-    expect(runTool).toHaveBeenCalledTimes(1);
-  });
-
-  it('signs the independent Remotion component using its prepared keychain and refreshes final hashes', async () => {
-    const fixture = createStickmanFixture();
-    const findIdentity = vi.fn(() => 'Developer ID Application: Junxi YIN (NVRH5R5DJ5)');
-    const signBinary = vi.fn(path => writeFileSync(path, Buffer.concat([
-      readFileSync(path), Buffer.from('-component-signature')
-    ])));
-    const withKeychain = vi.fn(async (env, action) => action({ ...env, APPLE_KEYCHAIN: '/tmp/component-test.keychain' }));
-    await signRemotionComponent(fixture.runtimeRoot, {
-      ...signingEnv(), OPENCREATOR_SIGN_CREATOR_RUNTIME: '1', CSC_LINK: 'test-p12', CSC_KEY_PASSWORD: 'test-password'
-    }, { platform: 'darwin', withKeychain, findIdentity, findBinaries: () => fixture.binaryPaths, signBinary });
-    expect(withKeychain).toHaveBeenCalledTimes(1);
-    expect(findIdentity).toHaveBeenCalledWith('NVRH5R5DJ5', '/tmp/component-test.keychain');
-    const browserCall = signBinary.mock.calls.find(([path]) => path === fixture.binaryPaths[0]);
-    expect(browserCall.slice(0, 3)).toEqual([fixture.binaryPaths[0], 'Developer ID Application: Junxi YIN (NVRH5R5DJ5)', '/tmp/component-test.keychain']);
-    const entitlements = readFileSync(browserCall[3], 'utf8');
-    expect(entitlements).toMatch(/com\.apple\.security\.cs\.allow-jit<\/key>\s*<true\/>/);
-    expect(entitlements).toMatch(/com\.apple\.security\.cs\.allow-unsigned-executable-memory<\/key>\s*<true\/>/);
-    expect(entitlements).toMatch(/com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<false\/>/);
-    expect(() => verifyStickmanRuntime(fixture.runtimeRoot, 'darwin', 'arm64')).not.toThrow();
-  });
-
-  it('does not grant browser JIT permissions to other Remotion native binaries', async () => {
-    const fixture = createStickmanFixture();
-    const compositor = join(fixture.runtimeRoot, 'node_modules', 'compositor', 'ffmpeg');
-    mkdirSync(dirname(compositor), { recursive: true });
-    writeFileSync(compositor, 'ffmpeg');
-    const manifestPath = join(fixture.runtimeRoot, 'manifest.json');
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    manifest.resources.push({ ...manifest.resources.find(resource => resource.kind === 'browser'), path: relative(fixture.runtimeRoot, compositor).replaceAll('\\', '/'), kind: 'renderer', sha256: hashFile(compositor), bytes: readFileSync(compositor).length });
-    writeFileSync(manifestPath, JSON.stringify(manifest));
-    const signBinary = vi.fn();
-    await signRemotionComponent(fixture.runtimeRoot, {
-      ...signingEnv(), OPENCREATOR_SIGN_CREATOR_RUNTIME: '1', APPLE_KEYCHAIN: '/tmp/component-test.keychain'
-    }, { platform: 'darwin', findIdentity: () => 'test-identity', findBinaries: () => [...fixture.binaryPaths, compositor], signBinary });
-    expect(signBinary).toHaveBeenCalledWith(compositor, 'test-identity', '/tmp/component-test.keychain');
-    expect(() => verifyStickmanRuntime(fixture.runtimeRoot, 'darwin', 'arm64')).not.toThrow();
-  });
-
   it('verifies the input, signs binaries and records their final hashes', async () => {
     const fixture = createFixture();
     const verifyRuntime = vi.fn(verifyCreatorRuntime);
@@ -116,6 +47,7 @@ describe('Creator Runtime Developer ID signing', () => {
         }
       }
     }, {
+      ...fixture.build,
       env: {
         OPENCREATOR_APPLE_TEAM_ID: 'NVRH5R5DJ5',
         OPENCREATOR_DESKTOP_TARGET_ARCH: 'arm64'
@@ -144,6 +76,14 @@ describe('Creator Runtime Developer ID signing', () => {
       join(fixture.runtimeRoot, 'manifest.json'),
       'utf8'
     ));
+    expect(manifest.cliSigning).toEqual({
+      unsignedSha256: fixture.build.manifest.binaries['krillinai-cli'].sha256,
+      signedSha256: hashFile(fixture.binaryPaths[0])
+    });
+    expect(() => verifyCreatorRuntimeBuild(fixture.runtimeRoot, 'darwin', 'arm64', {
+      ...fixture.build, allowSigned: true
+    })).not.toThrow();
+    expect(() => verifyCreatorRuntimeBuild(fixture.runtimeRoot, 'darwin', 'arm64', fixture.build)).toThrow('signing record');
     for (const path of fixture.binaryPaths) {
       const relativePath = relative(fixture.runtimeRoot, path)
         .replaceAll('\\', '/');
@@ -169,6 +109,7 @@ describe('Creator Runtime Developer ID signing', () => {
     const fixture = createFixture({ javascriptRuntime: true });
     const signBinary = vi.fn();
     await signCreatorRuntimeBundle(createContext(fixture.appOutDir), {
+      ...fixture.build,
       env: signingEnv(), findIdentity: () => 'Developer ID Application: Junxi YIN (NVRH5R5DJ5)',
       findBinaries: () => fixture.binaryPaths, signBinary
     });
@@ -179,30 +120,6 @@ describe('Creator Runtime Developer ID signing', () => {
         expect(call).toHaveLength(3);
       }
     }
-  });
-
-  it('signs the packaged Stickman browser and refreshes its manifest', async () => {
-    const fixture = createStickmanFixture();
-    const signBinary = vi.fn(path => {
-      writeFileSync(path, Buffer.concat([
-        readFileSync(path),
-        Buffer.from('-developer-id-signature')
-      ]));
-    });
-
-    await signStickmanRuntimeBundle(createContext(fixture.appOutDir), {
-      env: signingEnv(),
-      findIdentity: () => 'Developer ID Application: Junxi YIN (NVRH5R5DJ5)',
-      findBinaries: () => fixture.binaryPaths,
-      signBinary
-    });
-
-    expect(signBinary).toHaveBeenCalledTimes(fixture.binaryPaths.length);
-    expect(() => verifyStickmanRuntime(
-      fixture.runtimeRoot,
-      'darwin',
-      'arm64'
-    )).not.toThrow();
   });
 
   it('signs native dependencies in the packaged Daemon', async () => {
@@ -217,7 +134,7 @@ describe('Creator Runtime Developer ID signing', () => {
       'daemon'
     );
     const binaryPaths = [
-      join(daemonRoot, 'node_modules', '@remotion', 'compositor', 'ffmpeg'),
+      join(daemonRoot, 'node_modules', 'better-sqlite3', 'build', 'Release', 'better_sqlite3.node'),
       join(daemonRoot, 'node_modules', '@img', 'sharp', 'libvips.dylib')
     ];
     for (const path of binaryPaths) {
@@ -265,6 +182,8 @@ function signingEnv() {
 function createFixture(options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'opencreator-runtime-signing-'));
   temporaryDirectories.push(root);
+  const build = createKrillinBuildFixture(root);
+  const metadata = runtimeBuildMetadata(build.manifest);
   const appOutDir = join(root, 'mac-arm64');
   const runtimeRoot = join(
     appOutDir,
@@ -274,13 +193,16 @@ function createFixture(options = {}) {
     'creator-runtime',
     'krillinai'
   );
+  const portablePython = 'yt-dlp-runtime/python/bin/python3.13';
   const files = {
     'bin/krillinai-cli': 'krillin',
     'bin/ffmpeg': 'ffmpeg',
     'bin/ffprobe': 'ffprobe',
-    'bin/yt-dlp': 'yt-dlp',
+    [portablePython]: 'python3.13',
+    'yt-dlp-runtime/yt-dlp': '#!/usr/bin/env python3\n',
+    'yt-dlp-runtime/cacert.pem': '-----BEGIN CERTIFICATE-----\n',
     ...(options.javascriptRuntime ? { 'bin/node': 'node' } : {}),
-    'build-record.json': '{"version":1}',
+    'build-record.json': JSON.stringify({ version: 1, ...metadata }),
     'subtitle-style.json': '{"version":1}'
   };
   for (const [relativePath, contents] of Object.entries(files)) {
@@ -291,7 +213,7 @@ function createFixture(options = {}) {
   const resources = Object.keys(files).map(path => ({
     path,
     sha256: hashFile(join(runtimeRoot, path)),
-    kind: path.startsWith('bin/') ? 'executable' : 'asset'
+    kind: path.startsWith('bin/') || path === portablePython ? 'executable' : 'asset'
   }));
   const manifest = {
     version: 1,
@@ -299,13 +221,17 @@ function createFixture(options = {}) {
     cliVersion: 'test',
     sourceCommit: 'test',
     sourceSha256: 'b'.repeat(64),
+    ...metadata,
     integrationPatchSha256: 'a'.repeat(64),
     platform: 'darwin',
     arch: 'arm64',
     ytDlp: {
-      mode: 'standalone',
+      mode: 'python',
       version: 'test',
-      executable: 'bin/yt-dlp',
+      pythonVersion: '3.13.3',
+      executable: portablePython,
+      script: 'yt-dlp-runtime/yt-dlp',
+      certificateBundle: 'yt-dlp-runtime/cacert.pem',
       ...(options.javascriptRuntime ? { javascriptRuntime: {
         name: 'node', version: '22.23.2', executable: 'bin/node'
       } } : {})
@@ -317,75 +243,16 @@ function createFixture(options = {}) {
     `${JSON.stringify(manifest, null, 2)}\n`
   );
   return {
+    build,
     appOutDir,
     runtimeRoot,
     binaryPaths: [
       join(runtimeRoot, 'bin', 'krillinai-cli'),
       join(runtimeRoot, 'bin', 'ffmpeg'),
       join(runtimeRoot, 'bin', 'ffprobe'),
-      join(runtimeRoot, 'bin', 'yt-dlp'),
+      join(runtimeRoot, 'yt-dlp-runtime', 'python', 'bin', 'python3.13'),
       ...(options.javascriptRuntime ? [join(runtimeRoot, 'bin', 'node')] : [])
     ]
-  };
-}
-
-function createStickmanFixture() {
-  const root = mkdtempSync(join(tmpdir(), 'opencreator-stickman-signing-'));
-  temporaryDirectories.push(root);
-  const appOutDir = join(root, 'mac-arm64');
-  const runtimeRoot = join(
-    appOutDir,
-    'OpenCreator.app',
-    'Contents',
-    'Resources',
-    'stickman-runtime'
-  );
-  const files = {
-    'bundle/site/index.html': '<html></html>',
-    'browser/chrome-headless-shell': 'chromium',
-    'fonts/NotoSans-Bold.woff2': 'font',
-    'fonts/NotoSansSC-Bold.woff2': 'font',
-    'fonts/OFL.txt': 'license',
-    'visual-assets/catalog.json': '{}'
-  };
-  for (const character of [
-    'default', 'tech-guy', 'long-hair', 'short-hair', 'hiphop',
-    'student', 'elder', 'manager', 'chef', 'fitness'
-  ]) {
-    files[`characters/${character}.png`] = character;
-  }
-  for (const [relativePath, contents] of Object.entries(files)) {
-    const path = join(runtimeRoot, relativePath);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, contents);
-  }
-  const resources = Object.keys(files).map(path => ({
-    path,
-    kind: path.startsWith('browser/') ? 'browser'
-      : path.startsWith('bundle/') ? 'bundle'
-        : path.startsWith('fonts/') ? 'font'
-          : path.startsWith('characters/') ? 'character'
-            : 'visual-asset',
-    sha256: hashFile(join(runtimeRoot, path)),
-    bytes: readFileSync(join(runtimeRoot, path)).length,
-    version: 'test',
-    platform: 'darwin',
-    arch: 'arm64'
-  }));
-  writeFileSync(join(runtimeRoot, 'manifest.json'), `${JSON.stringify({
-    version: 1,
-    platform: 'darwin',
-    arch: 'arm64',
-    remotionVersion: '4.0.473',
-    chromiumVersion: '149.0.7790.0',
-    bundlePath: 'bundle/site',
-    browserExecutable: 'browser/chrome-headless-shell',
-    resources
-  }, null, 2)}\n`);
-  return {
-    appOutDir,
-    runtimeRoot,
-    binaryPaths: [join(runtimeRoot, 'browser', 'chrome-headless-shell')]
   };
 }
 
