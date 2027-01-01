@@ -11,6 +11,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   writeFile
 } from 'node:fs/promises';
@@ -20,6 +21,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDownloadExecutor } from '../../src/creator/download/executor.js';
 import { parseDownloadProbe } from '../../src/creator/download/probe-parser.js';
 import type { CreatorExecutorInput } from '../../src/creator/executor.js';
+import { createCreatorProcessControl } from '../../src/creator/process-tree.js';
+import { failureDiagnosticFromError } from '../../src/telemetry/diagnostic.js';
 
 let tempDir = '';
 
@@ -29,6 +32,61 @@ afterEach(async () => {
 });
 
 describe('creator download executor', () => {
+  it.skipIf(process.platform === 'win32')('suspends and continues the actual downloader without starting it again', async () => {
+    const binaries = await fakeBinaries({ holdDownload: true });
+    const workdir = join(tempDir, 'live-pause');
+    await mkdir(workdir);
+    const probe = parsedProbe();
+    const controller = new AbortController();
+    const stage = stageInput({ workdir, stageId: 'download', state: {
+      sourceUrl: probe.requestedUrl, mediaType: 'video', selectedOptionId: 'video-1080-1'
+    }, inputArtifacts: [await writeProbeArtifact(workdir, probe)] });
+    stage.signal = controller.signal;
+    stage.processControl = createCreatorProcessControl(controller.signal)!;
+    const ticks = async () => Number(await readFile(join(workdir, 'ticks'), 'utf8').catch(() => '0'));
+    const work = createDownloadExecutor(binaries).run(stage);
+    // Attach a rejection handler immediately so a failed assertion can clean up.
+    void work.catch(() => undefined);
+    try {
+      await expect.poll(ticks).toBeGreaterThan(2);
+      stage.processControl.pause();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const saved = await ticks();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(await ticks()).toBe(saved);
+      stage.processControl.resume();
+      await expect.poll(ticks).toBeGreaterThan(saved);
+      await writeFile(join(workdir, 'finish'), 'finish');
+      const result = await work;
+      expect(result.outputs[0]?.kind).toBe('source_video');
+      expect(await readFile(join(workdir, 'starts'), 'utf8')).toBe('1');
+    } finally {
+      controller.abort();
+      await work.catch(() => undefined);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('cancels a paused executor before it starts another subprocess', async () => {
+    const binaries = await fakeBinaries();
+    const workdir = join(tempDir, 'paused-before-spawn');
+    await mkdir(workdir);
+    const probe = parsedProbe();
+    const controller = new AbortController();
+    const reportProgress = vi.fn();
+    const stage = stageInput({ workdir, stageId: 'download', reportProgress, state: {
+      sourceUrl: probe.requestedUrl, mediaType: 'video', selectedOptionId: 'video-1080-1'
+    }, inputArtifacts: [await writeProbeArtifact(workdir, probe)] });
+    stage.signal = controller.signal;
+    stage.processControl = createCreatorProcessControl(controller.signal)!;
+    stage.processControl.pause();
+    const work = createDownloadExecutor(binaries).run(stage);
+    const canceled = expect(work).rejects.toThrow();
+    await expect.poll(() => reportProgress.mock.calls.some(([progress]) => progress.phase === 'preparing_download')).toBe(true);
+    controller.abort();
+    await canceled;
+    await expect(readFile(join(workdir, 'args.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it.each([null, 'not an SRT file'])('rejects missing or invalid subtitle output: %s', async subtitleContent => {
     const executor = createDownloadExecutor(await fakeBinaries({ subtitleContent }));
     const workdir = join(tempDir, 'subtitle-failure');
@@ -84,6 +142,68 @@ describe('creator download executor', () => {
     expect(await readFile(result.outputs[0]!.path!, 'utf8')).toContain('Hello subtitles');
   });
 
+  it('falls back to resolveSystemProxy for both download and preparePreviewSource when config.proxy is empty', async () => {
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+      vi.stubEnv(key, '');
+    }
+    try {
+      const binaries = await fakeBinaries();
+      const emptyConfig = await binaries.configStore.read();
+      emptyConfig.proxy = '';
+      const resolveOsProxy = vi.fn(async () => 'http://127.0.0.1:7899');
+      const executor = createDownloadExecutor({
+        ...binaries,
+        configStore: { read: async () => emptyConfig },
+        resolveSystemProxy: resolveOsProxy
+      } as never);
+
+      const workdir = join(tempDir, 'sys-proxy-probe');
+      await mkdir(workdir);
+      const probeUrl = 'https://www.instagram.com/reel/abc123/';
+      await executor.run(stageInput({
+        workdir,
+        stageId: 'probe',
+        state: { sourceUrl: probeUrl }
+      }));
+      const probeArgs = JSON.parse(await readFile(join(workdir, 'args.json'), 'utf8')) as string[];
+      expect(probeArgs).toEqual(expect.arrayContaining(['--proxy', 'http://127.0.0.1:7899']));
+      expect(resolveOsProxy).toHaveBeenCalledWith({ targetUrl: probeUrl });
+
+      const previewDir = join(tempDir, 'sys-proxy-preview');
+      await mkdir(previewDir);
+      await executor.run(previewInput({
+        workdir: previewDir,
+        sourceUrl: 'https://www.youtube.com/watch?v=sysproxy1'
+      }));
+      const previewArgs = JSON.parse(await readFile(join(previewDir, 'args.json'), 'utf8')) as string[];
+      expect(previewArgs).toEqual(expect.arrayContaining(['--proxy', 'http://127.0.0.1:7899']));
+      expect(resolveOsProxy).toHaveBeenCalledWith({ targetUrl: 'https://www.youtube.com/watch?v=sysproxy1' });
+
+      // Timeout while using OS system proxy with config.proxy === '' must emit proxy-connection wording
+      const timeoutDir = join(tempDir, 'sys-proxy-timeout');
+      await mkdir(timeoutDir);
+      const timeoutScript = join(timeoutDir, 'timeout-yt-dlp.mjs');
+      await writeFile(timeoutScript, `process.stderr.write('ERROR: [youtube] Unable to download webpage: Operation timed out\\n'); process.exit(1);`);
+      const timeoutExecutor = createDownloadExecutor({
+        ...binaries,
+        configStore: { read: async () => emptyConfig },
+        resolveSystemProxy: resolveOsProxy,
+        ytDlpPath: process.execPath,
+        ytDlpPrefixArgs: [timeoutScript]
+      } as never);
+      await expect(timeoutExecutor.run(stageInput({
+        workdir: timeoutDir,
+        stageId: 'probe',
+        state: { sourceUrl: probeUrl }
+      }))).rejects.toMatchObject({
+        code: 'network_unavailable',
+        message: expect.stringContaining('proxy connection')
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('downloads the queued draft source even if the URL changes before execution', async () => {
     const executor = createDownloadExecutor(await fakeBinaries());
     const workdir = join(tempDir, 'draft-preview');
@@ -99,7 +219,7 @@ describe('creator download executor', () => {
     expect(result.outputs[0]).toMatchObject({ kind: 'source_video', metadata: {
       previewOnly: true, playbackCompatible: true, settingsSnapshot: { sourceType: 'url', sourceUrl }
     } });
-    expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'downloading', percent: 42 }));
+    expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'downloading', percent: 33 }));
   });
   it.each([
     'https://x.com/creator/status/123', 'https://www.tiktok.com/@creator/video/123',
@@ -127,15 +247,141 @@ describe('creator download executor', () => {
     const args = JSON.parse(await readFile(join(workdir, 'args.json'), 'utf8')) as string[];
     expect(args).toContain('https://www.bilibili.com/video/BV18E421w7bf?p=3');
     expect(args).toContain('--no-playlist');
-    expect(args).toContain('download:oc-preview:%(progress)j');
+    expect(args).toContain('download:[download] %(progress._percent_str)s oc-preview:%(progress)j');
+    expect(args).toContain('before_dl:oc-preview-formats:%(format_id)s');
+    expect(args).toContain('before_dl:oc-preview-duration:%(duration)s');
+    expect(args).toContain('before_dl:oc-preview-metadata:%(requested_formats.:.{format_id,filesize,filesize_approx,tbr,abr})j');
     expect(args).not.toContain('--extract-audio');
     expect(result.outputs).toEqual([expect.objectContaining({
       kind: 'source_video', status: 'completed', sourceArtifactIds: [],
       metadata: expect.objectContaining({ settingsSnapshot: expect.objectContaining({ sourceUrl }), playbackCompatible: true })
     })]);
-    expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'downloading', percent: 42, downloadedBytes: 42, totalBytes: 100 }));
-    expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'downloading', percent: null, downloadedBytes: 10, totalBytes: null }));
-    expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'merging_media', percent: null }));
+    expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'downloading', percent: 33, downloadedBytes: 42, totalBytes: 100 }));
+    expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'merging_media', percent: 77 }));
+  });
+
+  it('keeps measured dual-stream preview progress visible and monotonic from the first video byte', async () => {
+    const executor = createDownloadExecutor(await fakeBinaries({
+      previewFormatId: '399+140-20',
+      previewFormatSizes: [8_350_655, 4_654_174],
+      previewProgressEvents: [
+        { downloaded_bytes: 4_175_327, total_bytes: 8_350_655, filename: 'video.mp4' },
+        { downloaded_bytes: 8_350_655, total_bytes: 8_350_655, filename: 'video.mp4' },
+        { downloaded_bytes: 1024, total_bytes: 4_654_174, filename: 'audio.m4a' },
+        { downloaded_bytes: 4_654_174, total_bytes: 4_654_174, filename: 'audio.m4a' }
+      ]
+    }));
+    const workdir = join(tempDir, 'preview-multi-resource');
+    await mkdir(workdir);
+    const reportProgress = vi.fn();
+    await executor.run(previewInput({
+      workdir,
+      sourceUrl: 'https://www.youtube.com/watch?v=demo',
+      reportProgress
+    }));
+
+    const progress = reportProgress.mock.calls
+      .map(([value]) => value as { phase?: string; percent?: number | null; downloadedBytes?: number; totalBytes?: number | null })
+      .filter(value => value.phase === 'downloading');
+    expect(progress.map(value => value.percent)).toEqual([25, 49, 49, 75]);
+    expect(progress.map(value => value.totalBytes)).toEqual(Array(4).fill(13_004_829));
+    expect(progress.map(value => value.downloadedBytes)).toEqual([4_175_327, 8_350_655, 8_351_679, 13_004_829]);
+  });
+
+  it('does not freeze a partial percentage while unknown-size resources keep downloading', async () => {
+    const executor = createDownloadExecutor(await fakeBinaries({
+      previewFormatId: 'video+audio',
+      previewProgressEvents: [
+        { downloaded_bytes: 100, total_bytes: 100, filename: 'video.mp4' },
+        { downloaded_bytes: 25, filename: 'audio.m4a' },
+        { downloaded_bytes: 50, filename: 'audio.m4a' },
+        { downloaded_bytes: 75, filename: 'audio.m4a' },
+        { downloaded_bytes: 100, total_bytes: 100, filename: 'audio.m4a' }
+      ]
+    }));
+    const workdir = join(tempDir, 'preview-unknown-sizes');
+    await mkdir(workdir);
+    const reportProgress = vi.fn();
+    await executor.run(previewInput({ workdir, sourceUrl: 'https://www.youtube.com/watch?v=demo', reportProgress }));
+
+    const progress = reportProgress.mock.calls
+      .map(([value]) => value as { phase?: string; percent?: number | null; downloadedBytes?: number; totalBytes?: number | null })
+      .filter(value => value.phase === 'downloading');
+    expect(progress.map(value => value.percent)).toEqual([null, null, null, null, 75]);
+    expect(progress.map(value => value.downloadedBytes)).toEqual([100, 125, 150, 175, 200]);
+    expect(progress.map(value => value.totalBytes)).toEqual([null, null, null, null, 200]);
+  });
+
+  it('advances preview progress using the selected format bitrate when yt-dlp has no byte total', async () => {
+    const executor = createDownloadExecutor(await fakeBinaries({
+      previewFormatId: '616+140-drc',
+      previewDuration: 121,
+      previewFormats: [
+        { format_id: '616', filesize: null, filesize_approx: null, tbr: 3549.491 },
+        { format_id: '140-drc', filesize: 1_966_756, filesize_approx: null, abr: 129.537 }
+      ],
+      previewProgressEvents: [
+        { downloaded_bytes: 300_000, total_bytes_estimate: 300_000, fragment_index: 1, fragment_count: 0,
+          _percent: 100, status: 'downloading', filename: 'video.mp4' },
+        { downloaded_bytes: 1_600_000, filename: 'video.mp4' },
+        { downloaded_bytes: 8_000_000, filename: 'video.mp4' },
+        { downloaded_bytes: 20_000_000, filename: 'video.mp4' }
+      ]
+    }));
+    const workdir = join(tempDir, 'preview-bitrate-estimate');
+    await mkdir(workdir);
+    const reportProgress = vi.fn();
+    await executor.run(previewInput({ workdir, sourceUrl: 'https://www.youtube.com/watch?v=demo', reportProgress }));
+
+    const progress = reportProgress.mock.calls
+      .map(([value]) => value as { phase?: string; percent?: number | null; downloadedBytes?: number; totalBytes?: number | null; totalBytesEstimated?: boolean })
+      .filter(value => value.phase === 'downloading');
+    expect(progress.map(value => value.percent)).toEqual([2, 4, 12, 28]);
+    expect(progress.map(value => value.downloadedBytes)).toEqual([300_000, 1_600_000, 8_000_000, 20_000_000]);
+    expect(progress.map(value => value.totalBytes)).toEqual(Array(4).fill(121 * 3549.491 * 1_000 / 8 + 1_966_756));
+    expect(progress.every(value => value.totalBytesEstimated === true)).toBe(true);
+  });
+
+  it('reports the measured ratio for a single preview resource', async () => {
+    const downloadedBytes = 39.4 * 1024 ** 2;
+    const totalBytes = 44.2 * 1024 ** 2;
+    const executor = createDownloadExecutor(await fakeBinaries({
+      previewProgressEvents: [{ downloaded_bytes: downloadedBytes, total_bytes: totalBytes, filename: 'video.mp4' }]
+    }));
+    const workdir = join(tempDir, 'preview-single-resource');
+    await mkdir(workdir);
+    const reportProgress = vi.fn();
+    await executor.run(previewInput({
+      workdir,
+      sourceUrl: 'https://www.youtube.com/watch?v=demo',
+      reportProgress
+    }));
+
+    const progress = reportProgress.mock.calls
+      .map(([value]) => value as { phase?: string; percent?: number | null; downloadedBytes?: number; totalBytes?: number | null })
+      .filter(value => value.phase === 'downloading');
+    expect(progress).toEqual([
+      expect.objectContaining({ percent: 67, downloadedBytes, totalBytes })
+    ]);
+  });
+
+  it('reports measured progress while converting a preview for local playback', async () => {
+    const executor = createDownloadExecutor(await fakeBinaries({ videoCodec: 'vp9' }));
+    const workdir = join(tempDir, 'preview-conversion');
+    await mkdir(workdir);
+    const reportProgress = vi.fn();
+    await executor.run(previewInput({
+      workdir,
+      sourceUrl: 'https://www.youtube.com/watch?v=demo',
+      reportProgress
+    }));
+
+    const progress = reportProgress.mock.calls
+      .map(([value]) => value as { phase?: string; percent?: number | null; phasePercent?: number | null })
+      .filter(value => value.phase === 'normalizing_media')
+    expect(progress.map(value => value.percent)).toEqual([80, 90]);
+    expect(progress.map(value => value.phasePercent)).toEqual([0, 50]);
+    expect(progress.every(value => Number.isInteger(value.percent) && Number.isInteger(value.phasePercent))).toBe(true);
   });
 
   it.each(['matching', 'different-part', 'missing', 'invalid'])('handles %s preview cache without mixing Bilibili parts', async cache => {
@@ -910,6 +1156,7 @@ describe('creator download executor', () => {
       '--ffmpeg-location',
       binaries.ffmpegPath,
       '--progress',
+      '--continue',
       '--progress-delta',
       '0.5',
       '-f',
@@ -941,8 +1188,13 @@ describe('creator download executor', () => {
     expect(downloadPercents).toEqual(
       [...downloadPercents].sort((left, right) => left - right)
     );
-    expect(downloadPercents[1]).toBeCloseTo(79.5, 1);
+    expect(downloadPercents).toEqual([35, 80, 81]);
     expect(downloadPercents.at(-1)).toBeGreaterThan(downloadPercents[1]!);
+    expect(reportProgress.mock.calls
+      .map(([progress]) => progress)
+      .filter(progress => progress.phase === 'downloading')
+      .map(progress => progress.bytesPerSecond))
+      .toEqual([2.5 * 1024 ** 2, 512_000, null]);
     expect(reportProgress).toHaveBeenLastCalledWith(expect.objectContaining({
       status: 'succeeded',
       phase: 'completed',
@@ -1039,7 +1291,8 @@ describe('creator download executor', () => {
     }));
     expect(reportProgress).toHaveBeenCalledWith(expect.objectContaining({
       phase: 'normalizing_media',
-      percent: 98.5
+      percent: 99,
+      phasePercent: 50
     }));
   }, 20_000);
 
@@ -1087,52 +1340,6 @@ describe('creator download executor', () => {
         hasVideo: false
       })
     })]);
-  });
-
-  it('downloads a YouTube source for stickman video without a probe artifact', async () => {
-    const binaries = await fakeBinaries();
-    const workdir = join(tempDir, 'stickman-source-work');
-    await mkdir(workdir, { recursive: true });
-    const reportProgress = vi.fn();
-    const executor = createDownloadExecutor(binaries);
-
-    const result = await executor.run(stageInput({
-      workdir,
-      stageId: 'acquire-source',
-      state: {
-        sourceUrl: 'https://www.youtube.com/watch?v=stickman-demo'
-      },
-      reportProgress
-    }));
-
-    const args = JSON.parse(
-      await readFile(join(workdir, 'args.json'), 'utf8')
-    ) as string[];
-    expect(args).toEqual(expect.arrayContaining([
-      '--proxy',
-      'http://127.0.0.1:7897',
-      '--ffmpeg-location',
-      binaries.ffmpegPath,
-      '-f',
-      'bestvideo+bestaudio/best',
-      '--merge-output-format',
-      'mp4'
-    ]));
-    expect(result.outputs).toEqual([expect.objectContaining({
-      kind: 'source_video',
-      status: 'completed',
-      metadata: expect.objectContaining({
-        source: 'stickman-video',
-        sourceUrl: 'https://www.youtube.com/watch?v=stickman-demo',
-        mimeType: 'video/mp4',
-        playbackCompatible: true
-      })
-    })]);
-    expect(reportProgress).toHaveBeenLastCalledWith(expect.objectContaining({
-      status: 'succeeded',
-      phase: 'completed',
-      percent: 100
-    }));
   });
 
   it('rejects a stale probe after the source URL changes', async () => {
@@ -1241,24 +1448,55 @@ describe('creator download executor', () => {
   });
 
   it('reports the yt-dlp timeout cause and safe public facts', async () => {
-    const binaries = await fakeBinaries({
-      failure: "ERROR: Unable to download API page: Connection to www.youtube.com timed out."
-    });
-    const workdir = join(tempDir, 'network-failure-work');
-    await mkdir(workdir, { recursive: true });
-    const executor = createDownloadExecutor(binaries);
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+      vi.stubEnv(key, '');
+    }
+    try {
+      const binaries = await fakeBinaries({
+        failure: "ERROR: Unable to download API page: Connection to www.youtube.com timed out."
+      });
+      const workdir = join(tempDir, 'network-failure-work');
+      await mkdir(workdir, { recursive: true });
 
-    await expect(executor.run(stageInput({
-      workdir,
-      stageId: 'probe',
-      state: {
-        sourceUrl: 'https://www.youtube.com/watch?v=demo'
-      }
-    }))).rejects.toMatchObject({
-      code: 'network_unavailable',
-      message: 'yt-dlp connection to the video platform timed out. Check the network or proxy settings.',
-      publicFacts: { kind: 'timeout', provider: 'yt-dlp' }
-    });
+      // With configured proxy -> emits proxy connection timeout wording
+      const proxiedExecutor = createDownloadExecutor({
+        ...binaries,
+        resolveSystemProxy: async () => undefined
+      });
+      await expect(proxiedExecutor.run(stageInput({
+        workdir,
+        stageId: 'probe',
+        state: {
+          sourceUrl: 'https://www.youtube.com/watch?v=demo'
+        }
+      }))).rejects.toMatchObject({
+        code: 'network_unavailable',
+        message: 'yt-dlp proxy connection to the video platform timed out. Check the network or proxy settings.',
+        publicFacts: { kind: 'timeout', provider: 'yt-dlp' }
+      });
+
+      // Without any proxy -> emits direct connection timeout wording
+      const directConfig = await binaries.configStore.read();
+      directConfig.proxy = '';
+      const directExecutor = createDownloadExecutor({
+        ...binaries,
+        configStore: { read: async () => directConfig },
+        resolveSystemProxy: async () => undefined
+      });
+      await expect(directExecutor.run(stageInput({
+        workdir,
+        stageId: 'probe',
+        state: {
+          sourceUrl: 'https://www.youtube.com/watch?v=demo'
+        }
+      }))).rejects.toMatchObject({
+        code: 'network_unavailable',
+        message: 'yt-dlp connection to the video platform timed out. Check the network or proxy settings.',
+        publicFacts: { kind: 'timeout', provider: 'yt-dlp' }
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('preserves a non-ASCII output filename split across stdout chunks', async () => {
@@ -1279,7 +1517,7 @@ describe('creator download executor', () => {
       inputArtifacts: [await writeProbeArtifact(workdir, probe)]
     }));
 
-    expect(result.outputs[0]?.path).toBe(join(workdir, fileName));
+    expect(result.outputs[0]?.path).toBe(await realpath(join(workdir, fileName)));
     expect(result.outputs[0]?.metadata?.fileName).toBe(fileName);
     expect(JSON.parse(await readFile(join(workdir, 'args.json'), 'utf8')))
       .toEqual(expect.arrayContaining(['--encoding', 'utf-8']));
@@ -1340,15 +1578,22 @@ describe('creator download executor', () => {
     await mkdir(workdir, { recursive: true });
     const executor = createDownloadExecutor(binaries);
 
-    await expect(executor.run(stageInput({
+    const failure = await executor.run(stageInput({
       workdir,
       stageId: 'probe',
       state: { sourceUrl: 'https://www.youtube.com/watch?v=demo' }
-    }))).rejects.toMatchObject({
+    })).then(() => undefined, error => error);
+    expect(failure).toMatchObject({
       code: 'network_unavailable',
       message: expect.stringContaining('proxy connection was refused'),
       publicFacts: { kind: 'connection-refused', provider: 'yt-dlp' }
     });
+    expect(failureDiagnosticFromError(failure, 'download.probe')).toMatchObject({
+      operation: 'yt-dlp.probe',
+      network: { route: 'proxy', peer: 'proxy', proxy_scope: 'loopback', proxy_port: 7897 },
+      evidence: ['connection_refused', 'proxy_failed']
+    });
+    expect(JSON.stringify(failureDiagnosticFromError(failure, 'download.probe'))).not.toContain('secret');
   });
 
   it('reports an upstream HTTP status without leaking the request URL', async () => {
@@ -1612,6 +1857,12 @@ async function fakeBinaries(input?: {
   reportedOutputName?: string;
   splitOutputUtf8?: boolean;
   subtitleContent?: string | null;
+  holdDownload?: boolean;
+  previewProgressEvents?: Array<Record<string, number | string | null>>;
+  previewFormatId?: string | null;
+  previewFormatSizes?: number[];
+  previewFormats?: Array<Record<string, number | string | null>>;
+  previewDuration?: number;
 }): Promise<{
   configStore: {
     read(): Promise<ReturnType<typeof createDefaultCreatorServicesConfig>>;
@@ -1631,9 +1882,10 @@ async function fakeBinaries(input?: {
   const failure = input?.failure;
   const videoCodec = input?.videoCodec ?? 'h264';
   await writeExecutable(ytDlpScriptPath, `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 const args = process.argv.slice(2);
+const previewProgressEvents = ${JSON.stringify(input?.previewProgressEvents ?? null)};
 writeFileSync(join(process.cwd(), 'args.json'), JSON.stringify(args));
 writeFileSync(join(process.cwd(), 'runtime-env.json'), JSON.stringify({
   sslCertificateFile: process.env.SSL_CERT_FILE ?? null
@@ -1665,16 +1917,41 @@ if (args.includes('--skip-download')) {
 const audio = args.includes('--extract-audio');
 const output = join(process.cwd(), ${JSON.stringify(input?.outputName ?? null)} ?? (audio ? 'download.mp3' : 'download.mp4'));
 const reportedOutput = join(process.cwd(), ${JSON.stringify(input?.reportedOutputName ?? null)} ?? ${JSON.stringify(input?.outputName ?? null)} ?? (audio ? 'download.mp3' : 'download.mp4'));
+if (${input?.holdDownload === true}) {
+  writeFileSync('starts', String(existsSync('starts') ? Number(readFileSync('starts', 'utf8')) + 1 : 1));
+  let ticks = 0;
+  while (!existsSync('finish')) {
+    writeFileSync('ticks', String(++ticks));
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
 writeFileSync(output, audio ? 'download-audio' : 'download-video');
 if (args.includes('--progress')) {
   if (args.includes('--progress-template')) {
-    process.stderr.write('oc-preview:{"downloaded_bytes":42,"total_bytes":100}\\n');
-    process.stderr.write('oc-preview:{"downloaded_bytes":10}\\n');
+    if (${JSON.stringify(input?.previewFormatId === undefined ? 'video' : input.previewFormatId)} !== null) {
+      process.stdout.write('oc-preview-formats:' + ${JSON.stringify(input?.previewFormatId === undefined ? 'video' : input.previewFormatId)} + '\\n');
+    }
+    if (${JSON.stringify(input?.previewDuration ?? null)} !== null) {
+      process.stdout.write('oc-preview-duration:' + ${JSON.stringify(input?.previewDuration ?? null)} + '\\n');
+    }
+    if (${JSON.stringify(input?.previewFormats ?? input?.previewFormatSizes ?? null)} !== null) {
+      process.stdout.write('oc-preview-metadata:' + JSON.stringify(${JSON.stringify(input?.previewFormats ?? (input?.previewFormatSizes ?? []).map((filesize, index) => ({ format_id: String(index), filesize })))}) + '\\n');
+    }
+    const events = previewProgressEvents ?? [
+      { downloaded_bytes: 42, total_bytes: 100 },
+      { downloaded_bytes: 10 }
+    ];
+    for (const event of events) {
+      const total = event.total_bytes ?? event.total_bytes_estimate;
+      const partPercent = typeof event._percent === 'number' ? event._percent
+        : typeof total === 'number' && total > 0 ? event.downloaded_bytes / total * 100 : null;
+      process.stderr.write('[download] ' + (partPercent === null ? 'N/A' : partPercent.toFixed(1) + '%') + ' oc-preview:' + JSON.stringify(event) + '\\n');
+    }
   }
-  process.stderr.write('[download] 42.0% of 100B\\n');
+  process.stderr.write('[download] 42.0% of 100B at 2.50MiB/s ETA 00:01\\n');
   if (!audio) {
-    process.stderr.write('[download] 100% of 100B\\n');
-    process.stderr.write('[download] 10.0% of 20B\\n');
+    process.stderr.write('[download] 100% of 100B in 00:01 at 512.00KB/s\\n');
+    process.stderr.write('[download] 10.0% of 20B at Unknown B/s ETA Unknown\\n');
   }
 }
 process.stderr.write(audio ? '[ExtractAudio] Destination\\n' : '[Merger] Merging formats\\n');
@@ -1697,6 +1974,11 @@ copyFileSync(args[inputIndex + 1], args.at(-1));
 process.stderr.write('out_time=00:00:06.000000\\n');
 `);
   await writeExecutable(ffprobeScriptPath, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('format=duration')) {
+  process.stdout.write('12\\n');
+  process.exit(0);
+}
 const path = process.argv.at(-1) ?? '';
 const audio = path.endsWith('.mp3');
 const compatible = path.endsWith('.playable.mp4');
@@ -1768,7 +2050,7 @@ async function writeProbeArtifact(
 
 function stageInput(input: {
   workdir: string;
-  stageId: 'probe' | 'download' | 'acquire-source';
+  stageId: 'probe' | 'download';
   state: CreatorJob['state'];
   progress?: CreatorStageRun['progress'];
   inputArtifacts?: CreatorArtifact[];
@@ -1778,9 +2060,7 @@ function stageInput(input: {
   const job: CreatorJob = {
     id: 'download_job',
     projectId: 'project_1',
-    templateId: input.stageId === 'acquire-source'
-      ? 'stickman-video'
-      : 'video-download',
+    templateId: 'video-download',
     templateVersion: 2,
     status: 'running',
     revision: 1,
@@ -1830,7 +2110,7 @@ function previewInput(input: {
   reportProgress?: CreatorExecutorInput['reportProgress'];
 }): CreatorExecutorInput {
   const stage = stageInput({
-    ...input, stageId: 'acquire-source',
+    ...input, stageId: 'download',
     state: { sourceType: 'url', sourceUrl: 'https://www.bilibili.com/video/BV18E421w7bf?p=2' },
     progress: { inputResultVersion: 1 }
   });

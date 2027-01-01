@@ -1,10 +1,18 @@
 import { copyFile, link, lstat, mkdir, realpath, rename, writeFile } from 'node:fs/promises';
-import { normalizeVideoSourceUrl, publicErrorCodeFromFailure, videoSourceIdentity } from '@opencreator/protocol';
+import {
+  isSameLanguageTranslation,
+  normalizeCreatorLanguage,
+  normalizeVideoSourceUrl,
+  publicErrorCodeFromFailure,
+  videoSourceIdentity
+} from '@opencreator/protocol';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   CreatorArtifact,
+  CreatorDubbingSegment,
   CreatorJson,
-  CreatorServicesConfig
+  CreatorServicesConfig,
+  PublicErrorFacts
 } from '@opencreator/protocol';
 import type { CreatorServicesConfigStore } from '../../creator-services/config-store.js';
 import type {
@@ -14,6 +22,7 @@ import type {
   CreatorExecutorResult
 } from '../executor.js';
 import { CreatorExecutorError } from '../executor.js';
+import { attachFailureDiagnostic, failureDiagnosticFromError } from '../../telemetry/diagnostic.js';
 import { publicFactsFromFailure } from '../public-error-facts.js';
 import { creatorSubtitleStyleSchema } from '../presets/module-schemas.js';
 import { validateMediaFile } from '../validators/media.js';
@@ -26,15 +35,20 @@ import {
 } from './cli-runner.js';
 import type { KrillinDependencyLoader } from './dependency-loader.js';
 import { preflightKrillinDependencies } from './dependency-preflight.js';
-import { createKrillinCliExecutionPlan } from './execution-plan.js';
+import { createKrillinCliExecutionPlan, isYouTubeSource } from './execution-plan.js';
 import { readKrillinRuntimeManifest, resolveInside } from './manifest.js';
 import type { YtDlpRuntime } from '../yt-dlp/runtime.js';
+import { embeddedYtDlpFailure } from '../yt-dlp/failure.js';
+import { assessKrillinTranscription } from './transcription-language.js';
+import { translationResumeStage } from './translation-resume.js';
+import { dubbingSubtitle, type DubbingSegments } from './dubbing-segments.js';
 
 export function createKrillinExecutor(input: {
   resourceRoot: string;
   jobsRoot: string;
   dependencyLoader: KrillinDependencyLoader;
   configStore: Pick<CreatorServicesConfigStore, 'read'>;
+  dubbingSegments?: DubbingSegments;
   getYtDlpRuntime?(sourceUrl?: string): YtDlpRuntime | undefined;
   verificationCachePath?: string;
   ensureRuntimeReady?(): Promise<void>;
@@ -43,17 +57,52 @@ export function createKrillinExecutor(input: {
   return {
     id: 'krillinai',
     async run(stageInput): Promise<CreatorExecutorResult> {
-      const stage = filterObsoleteSourceVideo(stageInput);
+      let stage = filterStaleDubbedMedia(filterObsoleteSourceVideo(stageInput));
       await input.ensureRuntimeReady?.();
       const configured = await input.configStore.read();
       const preflight = preflightKrillinDependencies(input.resourceRoot, configured, {
         cachePath: input.verificationCachePath
       });
       const ffprobe = executablePath(input.resourceRoot, /(?:^|\/)ffprobe(?:\.exe)?$/i);
-      const materializedArtifacts = await writeArtifactIndex(input.jobsRoot, stage);
       const options = buildKrillinStageOptions(stage);
+      const llmOverride = preflight.config.llm.source === 'codex' ? input.getCodexLlmConfig?.() : undefined;
+      stage = translationResumeStage(stage, options, preflight.config, llmOverride);
+      await mkdir(stage.workdir, { recursive: true });
+      if (stage.stageRun.progress?.segmentedDubbing === true) {
+        const version = stage.stageRun.progress.inputResultVersion;
+        if (!input.dubbingSegments || typeof version !== 'number') {
+          throw new CreatorExecutorError('unsupported_capability', 'Segmented dubbing is unavailable');
+        }
+        const { artifact, path, scope, initial } = dubbingSubtitle(stage.job, version);
+        const segments = await input.dubbingSegments.list(stage.job.id, path, scope, initial);
+        const confirmed = stage.stageRun.progress.dubbingTakeIds;
+        if (stage.job.state.compositionReview === true && (!Array.isArray(confirmed)
+          || confirmed.length !== segments.length || segments.some((segment, index) => segment.adopted?.id !== confirmed[index]))) {
+          throw new CreatorExecutorError('dubbing_take_changed', 'The dubbed audio changed after composition was confirmed');
+        }
+        const audio = join(stage.workdir, 'timeline-dubbing.wav');
+        await input.dubbingSegments.assemble(stage.job.id, segments, audio, stage.signal);
+        const dubbedSubtitle = await materializeDubbedSubtitleInput(
+          stage.inputArtifacts,
+          artifact,
+          path,
+          segments,
+          join(stage.workdir, 'timeline-dubbing.srt')
+        );
+        stage = {
+          ...stage,
+          inputArtifacts: [
+            ...stage.inputArtifacts.filter(item => item.kind !== 'dubbed_audio' && item.kind !== 'dubbed_video' && item.kind !== 'target_subtitle'),
+            dubbedSubtitle,
+            { ...artifact, id: stage.stageRun.id, kind: 'dubbed_audio', path: audio }
+          ]
+        };
+      }
+      const jobsRoot = await realpath(input.jobsRoot);
+      const materializedArtifacts = await writeArtifactIndex(jobsRoot, stage);
       let artifacts: KrillinResultArtifact[];
       let captionFallbackProgress: Record<string, CreatorJson> = {};
+      let transcriptionMetadata: Record<string, CreatorJson> | undefined;
       try {
         const attempts = createKrillinCliExecutionPlan(
           resolveKrillinStageContract(stage).stageType,
@@ -63,6 +112,12 @@ export function createKrillinExecutor(input: {
           },
           options
         );
+        if (stage.stageRun.stageId === 'clip' && options.captionSource === 'any'
+          && isYouTubeSource(stringValue(options.sourceUrl))) {
+          attempts[0]!.options = { ...attempts[0]!.options, deferTranscription: true };
+          attempts[0]!.continueOnErrorCodes = ['clip_transcription_required'];
+          attempts.push({ options: { ...options, deferTranscription: false, captionSource: 'whisper' } });
+        }
         let completed: KrillinResultArtifact[] | undefined;
         let deferredFailure: KrillinCliError | undefined;
         for (const attempt of attempts) {
@@ -75,6 +130,16 @@ export function createKrillinExecutor(input: {
           };
           try {
             if (requiresTranscriptionDependency(stage.stageRun.stageId, attempt.options)) {
+              if (!stage.inputArtifacts.some(artifact => artifact.kind === 'source_subtitle' || artifact.kind === 'target_subtitle')) {
+                const assessment = assessKrillinTranscription(preflight.config, stringValue(attempt.options.originLanguage) ?? 'en');
+                if (assessment.support === 'unsupported') throw new CreatorExecutorError('creator_transcription_language_unsupported',
+                  `${assessment.provider} / ${assessment.model} does not support ${assessment.productLanguage}. Change the speech recognition service or import source subtitles.`);
+                if (assessment.capability.timestamps === 'none') throw new CreatorExecutorError('creator_transcription_timestamps_unavailable',
+                  'Select a speech recognition service that returns subtitle timestamps.');
+                transcriptionMetadata = { provider: assessment.provider, model: assessment.model, executionModel: assessment.executionModel,
+                  productLanguage: assessment.productLanguage, backendLanguage: assessment.backendLanguage,
+                  profileVersion: assessment.capability.profileVersion, languageSupport: assessment.support };
+              }
               await ensureKrillinTranscriptionDependency(
                 input.dependencyLoader,
                 preflight.config,
@@ -86,7 +151,7 @@ export function createKrillinExecutor(input: {
             }
             completed = await runKrillinCli({
               resourceRoot: input.resourceRoot,
-              jobsRoot: input.jobsRoot,
+              jobsRoot,
               dependencyRoot: input.dependencyLoader.root,
               manifest: preflight.manifest,
               stage: attemptStage,
@@ -95,9 +160,7 @@ export function createKrillinExecutor(input: {
               source: attempt.source,
               options: attempt.options,
               ytDlpRuntime: input.getYtDlpRuntime?.(stringValue(attempt.options.sourceUrl)),
-              llmOverride: preflight.config.llm.source === 'codex'
-                ? input.getCodexLlmConfig?.()
-                : undefined
+              llmOverride
             });
             break;
           } catch (error) {
@@ -107,7 +170,9 @@ export function createKrillinExecutor(input: {
               && !stage.signal.aborted
             ) {
               deferredFailure = error;
-              const message = error.code === 'platform_caption_invalid'
+              const message = error.code === 'clip_transcription_required'
+                ? 'No usable platform subtitles were found. Switched to speech transcription.'
+                : error.code === 'platform_caption_invalid'
                 ? 'Platform subtitle parsing failed. Switched to speech transcription.'
                 : 'No usable platform subtitles were found. Switched to speech transcription.';
               captionFallbackProgress = {
@@ -142,7 +207,9 @@ export function createKrillinExecutor(input: {
         const normalized = normalizeKrillinFailure({
           code: error.code,
           kind: error.kind,
-          message: error.message
+          message: error.message,
+          proxyUsed: error.proxyUsed,
+          stageType: resolveKrillinStageContract(stage).stageType
         });
         throw CreatorExecutorError.from(normalized.code, error, normalized.message);
       }
@@ -150,12 +217,24 @@ export function createKrillinExecutor(input: {
         && stage.stageRun.stageId === 'subtitle'
         ? artifacts.filter(artifact => artifact.kind === 'target_subtitle')
         : artifacts;
+      const reviewedTts = options.reviewedDubbing === true;
       const outputs = await validateResultArtifacts({
         stage,
-        jobsRoot: input.jobsRoot,
-        artifacts: relevantArtifacts,
+        jobsRoot,
+        artifacts: reviewedTts ? relevantArtifacts.filter(artifact => artifact.kind === 'dubbed_audio') : relevantArtifacts,
         ffprobe
       });
+      if (reviewedTts) {
+        const subtitle = stage.inputArtifacts.find(artifact => artifact.kind === 'target_subtitle');
+        const audio = outputs.find(output => output.kind === 'dubbed_audio');
+        if (!input.dubbingSegments || !subtitle?.path || !audio) {
+          throw new CreatorExecutorError('dubbing_segments_incomplete', 'Could not prepare the editable dubbing track');
+        }
+        const targetLanguage = stringValue(stage.job.state.targetLanguage);
+        const segments = await input.dubbingSegments.seed(stage.job.id, stage.stageRun.id, subtitle.path, stage.workdir, stage.signal, { targetLanguage });
+        audio.metadata = { ...audio.metadata, dubbingSubtitleId: subtitle.id, dubbingSegments: segments };
+      }
+      if (transcriptionMetadata) for (const output of outputs) output.metadata = { ...output.metadata, transcription: transcriptionMetadata };
       return {
         outputs: stage === stageInput ? outputs : outputs.map(output => ({
           ...output,
@@ -190,11 +269,23 @@ function filterObsoleteSourceVideo(input: CreatorExecutorInput): CreatorExecutor
   return inputArtifacts.length === input.inputArtifacts.length ? input : { ...input, inputArtifacts };
 }
 
+function filterStaleDubbedMedia(input: CreatorExecutorInput): CreatorExecutorInput {
+  if (input.job.templateId !== 'video-translation'
+    || (input.stageRun.stageId !== 'render-horizontal' && input.stageRun.stageId !== 'render-vertical')) return input;
+  const inputArtifacts = input.inputArtifacts.filter(artifact => (
+    artifact.kind !== 'dubbed_audio' && artifact.kind !== 'dubbed_video'
+  ) || artifact.status === 'completed');
+  return inputArtifacts.length === input.inputArtifacts.length ? input : { ...input, inputArtifacts };
+}
+
 function requiresTranscriptionDependency(
   stageId: string,
   options: Record<string, unknown>
 ): boolean {
-  return stageId === 'subtitle' && options.captionSource !== 'platform';
+  return ((stageId === 'subtitle' || stageId === 'transcription') && options.captionSource !== 'platform')
+    || (stageId === 'clip' && (options.sourceType === 'file'
+      || options.captionSource === 'whisper'
+      || !isYouTubeSource(stringValue(options.sourceUrl))));
 }
 
 async function ensureKrillinTranscriptionDependency(
@@ -221,37 +312,77 @@ async function ensureKrillinTranscriptionDependency(
   });
 }
 
-export function normalizeKrillinFailure(error: { code?: string; kind?: string; message?: string } | undefined): {
+export function normalizeKrillinFailure(error: {
+  code?: string;
+  kind?: string;
+  message?: string;
+  proxyUsed?: boolean;
+  stageType?: KrillinStageContract['stageType'];
+} | undefined): {
   code: string;
   message: string;
 } {
   const message = error?.message ?? 'KrillinAI stage failed';
+  if (error?.code === 'transcription_config_missing') {
+    return { code: 'creator_transcription_config_missing', message };
+  }
+  if (error?.code === 'tts_config_missing') {
+    return { code: 'creator_tts_config_missing', message };
+  }
+  if (error?.code === 'llm_config_missing') {
+    return { code: 'creator_llm_config_missing', message };
+  }
   if (/^prepare_(?:media|audio_fallback)_failed$/.test(error?.code ?? '') && /\[Douyin(?:\+[^\]]+)?\]/i.test(message)) {
     if (/Douyin request signature is required/i.test(message)) return { code: 'platform_request_signature_required', message };
     if (/fresh cookies|Douyin browser identity was rejected/i.test(message)) return { code: 'platform_session_required', message };
   }
+  if (error?.code && /^prepare_(?:media|audio_fallback)_failed$/.test(error.code)) {
+    const ytDlpFailure = embeddedYtDlpFailure(error.code, message, { proxyUsed: error.proxyUsed });
+    if (ytDlpFailure) {
+      return {
+        code: ytDlpFailure.code,
+        message: error.proxyUsed && ytDlpFailure.code === 'network_unavailable' && ytDlpFailure.publicFacts?.kind === 'timeout'
+          ? ytDlpFailure.message
+          : message
+      };
+    }
+  }
   if (error?.code !== undefined && [
     'audio_no_speech', 'audio_transcription_empty', 'audio_transcription_invalid_response',
-    'audio_transcription_timestamps_missing', 'audio_transcription_api_failed'
+    'audio_transcription_timestamps_missing', 'audio_transcription_api_failed', 'audio_transcription_pending',
+    'audio_transcription_submission_unconfirmed', 'audio_transcription_result_expired',
+    'audio_transcription_rate_limited', 'credits_insufficient'
   ].includes(error.code)) {
     return { code: error.code, message };
   }
   if (
     error?.code === 'subtitle_style_load_failed'
     || error?.code === 'default_subtitle_style_load_failed'
-    || /(?:fontconfig|fontconfig error|could not load font|failed to find.*font|subtitle style)/i.test(message)
+    || (
+      error?.code !== 'krillin_cli_failed'
+      && /(?:fontconfig|fontconfig error|could not load font|failed to find.*font|subtitle style)/i.test(message)
+    )
   ) {
     return { code: 'creator_subtitle_style_unsupported', message };
   }
-  if (/OpenAI.*(?:杞綍|转录|transcri)|(?:杞綍|转录|transcri).*OpenAI/i.test(message)) {
-    return { code: 'creator_transcription_config_missing', message };
-  }
-  if (error?.code === 'usage' || error?.kind === 'usage') {
-    if (/(?:TTS|閰嶉煶|配音|语音合成)/i.test(message)) {
-      return { code: 'creator_tts_config_missing', message };
+  if (error?.code !== 'krillin_cli_failed') {
+    const allowsTranscriptionConfig = error?.stageType === undefined || error.stageType === 'subtitle' || error.stageType === 'clip';
+    const allowsTtsConfig = error?.stageType === undefined || error.stageType === 'tts';
+    const allowsLlmConfig = error?.stageType === undefined || error.stageType === 'subtitle' || error.stageType === 'clip';
+    if (
+      allowsTranscriptionConfig
+      && (error?.code === 'usage' || error?.kind === 'usage' || error?.code === 'audio_transcription_failed')
+      && /(?:使用\s*OpenAI\s*转录服务需要配置|OpenAI.*(?:转录|transcription).*(?:API\s*Key|配置|config|key)|(?:转录|transcription).*(?:API\s*Key|配置|config|key).*OpenAI|使用阿里云语音服务需要配置|使用\s*FunASR\s*需要配置|使用火山引擎语音识别需要配置|不支持的转录提供商|(?:fasterwhisper|whisperkit|whisper\.cpp).*模型选型配置不正确)/i.test(message)
+    ) {
+      return { code: 'creator_transcription_config_missing', message };
     }
-    if (/(?:LLM|澶фā鍨媩鏂囨湰缈昏瘧|大模型|文本翻译)/i.test(message)) {
-      return { code: 'creator_llm_config_missing', message };
+    if (error?.code === 'usage' || error?.kind === 'usage') {
+      if (allowsTtsConfig && /(?:TTS|配音|语音合成)/i.test(message)) {
+        return { code: 'creator_tts_config_missing', message };
+      }
+      if (allowsLlmConfig && /(?:LLM|大模型|文本翻译)/i.test(message)) {
+        return { code: 'creator_llm_config_missing', message };
+      }
     }
   }
   return { code: error?.kind === 'usage' ? 'usage' : error?.code ?? 'krillin_stage_failed', message };
@@ -259,6 +390,9 @@ export function normalizeKrillinFailure(error: { code?: string; kind?: string; m
 
 export function buildKrillinStageOptions(input: CreatorExecutorInput): Record<string, unknown> {
   const state = input.job.state;
+  const reviewedDubbing = input.job.templateId === 'video-translation' && input.stageRun.stageId === 'tts'
+    && state.compositionReview === true;
+  const sameLanguage = input.job.templateId === 'video-translation' && isSameLanguageTranslation(state);
   return compactObject({
     sourceType: state.sourceType,
     sourceUrl: state.sourceType !== 'subtitle' && typeof state.sourceUrl === 'string' ? normalizeVideoSourceUrl(state.sourceUrl) : undefined,
@@ -269,18 +403,22 @@ export function buildKrillinStageOptions(input: CreatorExecutorInput): Record<st
       typeof state.targetLanguage === 'string' ? state.targetLanguage : undefined
     ),
     captionSource: state.preferPlatformCaptions === false ? 'whisper' : 'any',
-    sourceOnly: input.job.templateId === 'stickman-video'
-      && input.stageRun.stageId === 'source-transcript',
+    clipCount: input.job.templateId === 'auto-clip' && input.job.templateVersion >= 3 ? state.clipCount : undefined,
+    reasonLocale: input.job.templateId === 'auto-clip' && input.job.templateVersion >= 3 ? state.reasonLocale : undefined,
+    duration: input.job.templateId === 'auto-clip' && input.job.templateVersion >= 3 ? state.duration : undefined,
+    sourceOnly: input.job.templateId === 'transcription' || sameLanguage,
     prepareVideo: input.job.templateId !== 'video-translation',
-    audioOnly: input.job.templateId === 'video-translation' && state.composeVideo !== true,
-    bilingual: input.stageRun.stageId === 'subtitles' || state.bilingual === true,
+    audioOnly: reviewedDubbing || input.job.templateId === 'video-translation' && state.sourceType === 'subtitle',
+    reviewedDubbing,
+    bilingual: sameLanguage ? false : (input.stageRun.stageId === 'subtitles' || state.bilingual === true),
+    embedSubtitles: state.embedSubtitles !== false,
     bilingualTop: state.subtitlePosition !== 'bottom',
     ttsProvider: typeof state.ttsProvider === 'string' ? state.ttsProvider : undefined,
     ttsModel: typeof state.ttsModel === 'string' ? state.ttsModel : undefined,
     voiceCode: typeof state.voiceCode === 'string' ? state.voiceCode : undefined,
     verticalTitle: typeof state.verticalTitle === 'string' ? state.verticalTitle : undefined,
     verticalSubtitle: typeof state.verticalSubtitle === 'string' ? state.verticalSubtitle : undefined,
-    dubbed: state.dubbing === true || state.dubbed === true,
+    dubbed: input.stageRun.progress?.segmentedDubbing === true || state.dubbing === true || state.dubbed === true,
     subtitleStyle: buildKrillinSubtitleStyle(state.subtitleStyle ?? (
       input.job.templateId === 'video-translation' ? compactObject({
         fontPreset: state.subtitleFont ?? 'sans',
@@ -290,6 +428,7 @@ export function buildKrillinStageOptions(input: CreatorExecutorInput): Record<st
         secondaryColor: state.subtitleSecondaryColor,
         outlineColor: state.subtitleOutlineColor,
         outlineWidth: state.subtitleOutlineWidth,
+        verticalOffset: state.subtitleVerticalOffset,
         shadow: compactObject({
           enabled: state.subtitleShadowEnabled,
           color: state.subtitleShadowColor,
@@ -304,13 +443,7 @@ export function buildKrillinStageOptions(input: CreatorExecutorInput): Record<st
 }
 
 export function normalizeKrillinLanguage(value: string | undefined): string | undefined {
-  const normalized = value?.trim().toLowerCase().replaceAll('_', '-');
-  if (!normalized) return undefined;
-  if (normalized === 'auto') return 'auto';
-  if (['zh-tw', 'zh-hant', 'zh-hk', 'zh-mo'].includes(normalized)) return 'zh_tw';
-  if (['zh', 'zh-cn', 'zh-hans', 'zh-sg'].includes(normalized)) return 'zh_cn';
-  if (normalized === 'iw') return 'he';
-  return normalized.split('-', 1)[0];
+  return value?.trim() ? normalizeCreatorLanguage(value) : undefined;
 }
 
 function combineKrillinFallbackFailures(platformFailure: KrillinCliError, fallbackFailure: unknown): Error {
@@ -318,21 +451,40 @@ function combineKrillinFallbackFailures(platformFailure: KrillinCliError, fallba
     ? fallbackFailure.message
     : 'Unknown audio transcription failure';
   const message = `Platform captions failed: ${platformFailure.message}; audio transcription fallback failed: ${fallbackMessage}`;
+  let combined: Error;
   if (fallbackFailure instanceof KrillinCliError) {
-    return new KrillinCliError(
+    const fallbackFacts: PublicErrorFacts = fallbackFailure.publicFacts;
+    combined = new KrillinCliError(
       fallbackFailure.code,
       message,
       fallbackFailure.kind,
       fallbackFailure.retryable,
-      { cause: fallbackFailure }
+      { cause: fallbackFailure },
+      {
+        ...(fallbackFacts.httpStatus === undefined ? {} : { http_status: fallbackFacts.httpStatus }),
+        ...(fallbackFacts.upstreamCode === undefined ? {} : { upstream_code: fallbackFacts.upstreamCode }),
+        ...(fallbackFacts.requestId === undefined ? {} : { request_id: fallbackFacts.requestId })
+      },
+      fallbackFailure.proxyUsed || platformFailure.proxyUsed
     );
-  }
-  if (fallbackFailure instanceof CreatorExecutorError) {
-    return new CreatorExecutorError(fallbackFailure.code, message, {},
+  } else if (fallbackFailure instanceof CreatorExecutorError) {
+    combined = new CreatorExecutorError(fallbackFailure.code, message, {},
       fallbackFailure.publicFacts, { cause: fallbackFailure });
+  } else {
+    combined = new CreatorExecutorError(publicErrorCodeFromFailure(fallbackFailure) ?? 'krillin_stage_failed',
+      message, {}, publicFactsFromFailure(fallbackFailure), { cause: fallbackFailure });
   }
-  return new CreatorExecutorError(publicErrorCodeFromFailure(fallbackFailure) ?? 'krillin_stage_failed',
-    message, {}, publicFactsFromFailure(fallbackFailure), { cause: fallbackFailure });
+  const finalDiagnostic = failureDiagnosticFromError(fallbackFailure, 'krillinai.subtitle');
+  if (finalDiagnostic === undefined) return combined;
+  return attachFailureDiagnostic(combined, {
+    ...finalDiagnostic,
+    steps: [
+      { operation: failureDiagnosticFromError(platformFailure, 'krillinai.subtitle')?.operation ?? 'krillinai.subtitle',
+        code: platformFailure.code, result: 'fallback' },
+      { operation: finalDiagnostic.operation,
+        code: publicErrorCodeFromFailure(fallbackFailure) ?? 'krillin_stage_failed', result: 'failed' }
+    ]
+  });
 }
 
 export function buildKrillinSubtitleStyle(value: CreatorJson | undefined): Record<string, unknown> | undefined {
@@ -390,12 +542,12 @@ export function buildKrillinSubtitleStyle(value: CreatorJson | undefined): Recor
   return {
     version: 1,
     horizontal: {
-      major: createStyle('Major', sizes.horizontalMajor, style.primaryColor, 20),
-      minor: createStyle('Minor', sizes.horizontalMinor, style.secondaryColor, 30)
+      major: createStyle('Major', sizes.horizontalMajor, style.primaryColor, 20 + style.verticalOffset),
+      minor: createStyle('Minor', sizes.horizontalMinor, style.secondaryColor, 30 + style.verticalOffset)
     },
     vertical: {
-      major: createStyle('Major', sizes.verticalMajor, style.primaryColor, 101),
-      minor: createStyle('Minor', sizes.verticalMinor, style.secondaryColor, 92)
+      major: createStyle('Major', sizes.verticalMajor, style.primaryColor, 101 + style.verticalOffset),
+      minor: createStyle('Minor', sizes.verticalMinor, style.secondaryColor, 92 + style.verticalOffset)
     }
   };
 }
@@ -419,12 +571,12 @@ function subtitleFontSizes(size: 'small' | 'medium' | 'large'): {
   verticalMinor: number;
 } {
   if (size === 'small') {
-    return { horizontalMajor: 12, horizontalMinor: 9, verticalMajor: 10, verticalMinor: 6 };
+    return { horizontalMajor: 14, horizontalMinor: 10, verticalMajor: 12, verticalMinor: 7 };
   }
   if (size === 'large') {
-    return { horizontalMajor: 18, horizontalMinor: 12, verticalMajor: 15, verticalMinor: 9 };
+    return { horizontalMajor: 22, horizontalMinor: 15, verticalMajor: 18, verticalMinor: 11 };
   }
-  return { horizontalMajor: 14, horizontalMinor: 10, verticalMajor: 12, verticalMinor: 7 };
+  return { horizontalMajor: 18, horizontalMinor: 12, verticalMajor: 15, verticalMinor: 9 };
 }
 
 function assBackColor(color: string, opacity: number): string {
@@ -441,8 +593,9 @@ async function writeArtifactIndex(
   jobsRoot: string,
   input: CreatorExecutorInput
 ): Promise<Array<{ id: string; kind: string; path: string }>> {
-  const jobRoot = resolve(jobsRoot, input.job.id);
-  await mkdir(jobRoot, { recursive: true });
+  const jobDirectory = resolve(jobsRoot, input.job.id);
+  await mkdir(jobDirectory, { recursive: true });
+  const jobRoot = await realpath(jobDirectory);
   const entries: Array<{ id: string; kind: string; relativePath: string; path: string }> = [];
   for (const artifact of input.inputArtifacts) {
     if (artifact.path === null) continue;
@@ -504,6 +657,7 @@ export async function validateResultArtifacts(input: {
       throw new CreatorExecutorError('krillin_output_escape', 'KrillinAI output escapes the current Job root');
     }
     let metadata: Record<string, CreatorJson> = {
+      ...artifact.metadata,
       fileName: basename(path),
       settingsSnapshot: input.stage.job.state,
       sha256: artifact.sha256 ?? null,
@@ -523,7 +677,7 @@ export async function validateResultArtifacts(input: {
           text: cue.text
         }))
       };
-    } else {
+    } else if (outputKind !== 'clip_index') {
       metadata = { ...metadata, ...(await validateMediaFile(path, input.ffprobe)) };
     }
     outputs.push({ kind: outputKind, status: 'completed', path, metadata,
@@ -547,7 +701,7 @@ function executablePath(resourceRoot: string, pattern: RegExp): string {
 }
 
 export type KrillinStageContract = {
-  stageType: 'subtitle' | 'tts' | 'render-horizontal' | 'render-vertical';
+  stageType: 'subtitle' | 'tts' | 'render-horizontal' | 'render-vertical' | 'clip';
   allowedOutputKinds: Set<string>;
   outputAliases: Record<string, string | undefined>;
   requiredOutputKinds: string[];
@@ -557,32 +711,20 @@ export function resolveKrillinStageContract(
   input: Pick<CreatorExecutorInput, 'job' | 'stageRun'>
 ): KrillinStageContract {
   const stageId = input.stageRun.stageId;
-  if (input.job.templateId === 'stickman-video') {
-    if (stageId === 'source-transcript') return {
-      stageType: 'subtitle',
-      allowedOutputKinds: new Set(['source_video', 'source_subtitle', 'target_subtitle', 'bilingual_subtitle', 'vertical_subtitle']),
-      outputAliases: { source_subtitle: 'source_subtitle' },
-      requiredOutputKinds: ['source_subtitle']
-    };
-    if (stageId === 'narration') return {
-      stageType: 'tts',
-      allowedOutputKinds: new Set(['dubbed_audio', 'dubbed_video', 'narration_audio']),
-      outputAliases: { dubbed_audio: 'narration_audio', narration_audio: 'narration_audio' },
-      requiredOutputKinds: ['narration_audio']
-    };
-    if (stageId === 'subtitles') return {
-      stageType: 'subtitle',
-      allowedOutputKinds: new Set(['source_video', 'source_subtitle', 'target_subtitle', 'bilingual_subtitle', 'vertical_subtitle']),
-      outputAliases: { bilingual_subtitle: 'bilingual_subtitle' },
-      requiredOutputKinds: ['bilingual_subtitle']
-    };
-    if (stageId === 'bilingual-render') return {
-      stageType: 'render-horizontal',
-      allowedOutputKinds: new Set(['horizontal_video', 'bilingual_video']),
-      outputAliases: { horizontal_video: 'bilingual_video', bilingual_video: 'bilingual_video' },
-      requiredOutputKinds: ['bilingual_video']
+  if (input.job.templateId === 'auto-clip' && input.job.templateVersion >= 3 && stageId === 'clip') {
+    return {
+      stageType: 'clip',
+      allowedOutputKinds: new Set(['source_video', 'clip_index', 'auto_clip_video']),
+      outputAliases: { source_video: 'source_video', clip_index: 'clip_index', auto_clip_video: 'auto_clip_video' },
+      requiredOutputKinds: ['clip_index', 'auto_clip_video']
     };
   }
+  if (input.job.templateId === 'transcription' && stageId === 'transcription') return {
+    stageType: 'subtitle',
+    allowedOutputKinds: new Set(['source_video', 'source_subtitle']),
+    outputAliases: { source_video: 'source_video', source_subtitle: 'source_subtitle' },
+    requiredOutputKinds: ['source_subtitle']
+  };
   if (input.job.templateId === 'auto-clip' && stageId === 'subtitle') {
     return {
       stageType: 'subtitle',
@@ -593,27 +735,21 @@ export function resolveKrillinStageContract(
   }
   if (stageId === 'subtitle' || stageId === 'tts' || stageId === 'render-horizontal' || stageId === 'render-vertical') {
     const expected = expectedOutputKinds(stageId);
+    const sourceOnly = input.job.templateId === 'video-translation' && isSameLanguageTranslation(input.job.state);
     return {
       stageType: stageId,
       allowedOutputKinds: expected,
       outputAliases: Object.fromEntries([...expected].map(kind => [kind, kind])),
-      requiredOutputKinds: requiredOutputKinds(stageId, input.job.templateId)
+      requiredOutputKinds: stageId === 'tts' && input.job.templateId === 'video-translation'
+        && input.job.state.compositionReview === true
+        ? ['dubbed_audio']
+        : requiredOutputKinds(stageId, input.job.templateId, { sourceOnly })
     };
   }
   throw new CreatorExecutorError('creator_stage_not_supported', `Unsupported KrillinAI stage ${stageId}`);
 }
 
-function krillinInputKind(input: CreatorExecutorInput, kind: string): string {
-  if (input.job.templateId !== 'stickman-video') return kind;
-  if (input.stageRun.stageId === 'narration' && kind === 'narration_subtitle') {
-    return 'target_subtitle';
-  }
-  if (
-    (input.stageRun.stageId === 'subtitles' || input.stageRun.stageId === 'bilingual-render')
-    && kind === 'clean_video'
-  ) {
-    return 'source_video';
-  }
+function krillinInputKind(_input: CreatorExecutorInput, kind: string): string {
   return kind;
 }
 
@@ -625,20 +761,31 @@ function expectedOutputKinds(stageId: string): Set<string> {
     'bilingual_subtitle',
     'vertical_subtitle'
   ]);
-  if (stageId === 'tts') return new Set(['source_video', 'dubbed_audio', 'dubbed_video']);
+  if (stageId === 'tts') return new Set([
+    'source_video', 'source_subtitle', 'target_subtitle', 'bilingual_subtitle', 'dubbed_audio', 'dubbed_video'
+  ]);
   if (stageId === 'render-horizontal') return new Set(['source_video', 'horizontal_video']);
   if (stageId === 'render-vertical') return new Set(['source_video', 'vertical_video']);
   return new Set();
 }
 
-function requiredOutputKinds(stageId: string, templateId?: string): string[] {
+function requiredOutputKinds(
+  stageId: string,
+  templateId?: string,
+  options?: { sourceOnly?: boolean }
+): string[] {
   if (stageId === 'subtitle' && templateId === 'auto-clip') {
     return ['target_subtitle'];
   }
   if (stageId === 'subtitle') {
-    return [...(templateId === 'video-translation' ? [] : ['source_video']), 'source_subtitle', 'target_subtitle', 'vertical_subtitle'];
+    return [
+      ...(templateId === 'video-translation' ? [] : ['source_video']),
+      'source_subtitle',
+      'target_subtitle',
+      ...(options?.sourceOnly ? [] : ['vertical_subtitle'])
+    ];
   }
-  if (stageId === 'tts') return ['dubbed_audio'];
+  if (stageId === 'tts') return ['target_subtitle', 'dubbed_audio'];
   if (stageId === 'render-horizontal') return ['horizontal_video'];
   if (stageId === 'render-vertical') return ['vertical_video'];
   return [];
@@ -663,4 +810,138 @@ function nonEmptyString(value: CreatorJson | undefined): string | undefined {
 
 function finiteNumber(value: CreatorJson | undefined): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+export async function materializeDubbedSubtitleInput(
+  inputArtifacts: CreatorArtifact[],
+  fallbackArtifact: CreatorArtifact,
+  subtitlePath: string,
+  segments: ReadonlyArray<CreatorDubbingSegment>,
+  outputPath: string
+): Promise<CreatorArtifact> {
+  const base = inputArtifacts.find(item => item.kind === 'target_subtitle') ?? fallbackArtifact;
+  const sourceSubtitleArtifact = inputArtifacts.find(item => item.kind === 'source_subtitle');
+  const previousCues = Array.isArray(base.metadata?.cues) ? base.metadata.cues : [];
+  const hasSnapshotShortCues = segments.length > 0 && segments.every(s => (s.adopted?.shortCues?.length ?? 0) > 0);
+  if (hasSnapshotShortCues) {
+    const previousSourceByCue = new Map<number, string>();
+    const rawSourceCues = Array.isArray(sourceSubtitleArtifact?.metadata?.cues) ? sourceSubtitleArtifact.metadata.cues : [];
+    for (const entry of rawSourceCues) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.id === 'number' && typeof rec.text === 'string' && rec.text.trim()) {
+          previousSourceByCue.set(rec.id, rec.text);
+        }
+      }
+    }
+    for (const entry of previousCues) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.id === 'number' && typeof rec.sourceText === 'string' && rec.sourceText.trim()) {
+          previousSourceByCue.set(rec.id, rec.sourceText);
+        }
+      }
+    }
+    const sorted = [...segments].sort((a, b) => (a.adopted?.actualStartMs ?? a.startMs) - (b.adopted?.actualStartMs ?? b.startMs));
+    const flattened: Array<{ index: number; startMs: number; endMs: number; text: string; sourceText?: string }> = [];
+    for (const segment of sorted) {
+      const segFallbackSource = segment.sourceText?.trim()
+        || (segment.cueIndexes ?? [segment.cueIndex]).map(id => previousSourceByCue.get(id)).filter(Boolean).join(' ')
+        || undefined;
+      for (const sc of segment.adopted!.shortCues!) {
+        const text = sc.text.trim();
+        if (!text) continue;
+        flattened.push({
+          index: flattened.length + 1,
+          startMs: sc.startMs,
+          endMs: sc.endMs,
+          text,
+          ...(sc.sourceText?.trim() || segFallbackSource ? { sourceText: sc.sourceText?.trim() || segFallbackSource } : {})
+        });
+      }
+    }
+    const content = flattened
+      .map(cue => `${cue.index}\n${formatSrtTimestamp(cue.startMs)} --> ${formatSrtTimestamp(cue.endMs)}\n${cue.text}\n`)
+      .join('\n');
+    await writeFile(outputPath, content, { mode: 0o600 });
+    const cues: CreatorJson[] = flattened.map(cue => ({
+      id: cue.index,
+      start: formatSrtTimestamp(cue.startMs),
+      end: formatSrtTimestamp(cue.endMs),
+      text: cue.text,
+      ...(cue.sourceText === undefined ? {} : { sourceText: cue.sourceText })
+    }));
+    const renderCues: CreatorJson[] = flattened.map(cue => ({
+      start: formatSrtTimestamp(cue.startMs),
+      end: formatSrtTimestamp(cue.endMs),
+      text: cue.text,
+      ...(cue.sourceText === undefined ? {} : { sourceText: cue.sourceText })
+    }));
+    const { renderCues: _ignoredRenderCues, ...restMetadata } = base.metadata ?? {};
+    return {
+      ...base,
+      kind: 'target_subtitle',
+      path: outputPath,
+      metadata: {
+        ...restMetadata,
+        cueCount: cues.length,
+        cues,
+        renderCues
+      }
+    };
+  }
+
+  const parsed = await validateSrtFile(subtitlePath, { allowOverlaps: true });
+  const sameCueText = (left: string, right: string) =>
+    left.replace(/\s+/g, ' ').trim() === right.replace(/\s+/g, ' ').trim();
+  const mapped = parsed.map(cue => {
+    const segment = segments.find(item => (
+      item.cueIndexes?.includes(cue.index)
+      ?? (item.startMs === cue.startMs && item.endMs === cue.endMs)
+    ));
+    const adoptedText = segment?.adopted?.text.trim();
+    if ((segment?.cueIndexes?.length ?? 1) > 1 && adoptedText && sameCueText(adoptedText, segment!.text)) {
+      return { ...cue };
+    }
+    return { ...cue, text: adoptedText ? adoptedText : cue.text };
+  });
+  const content = mapped
+    .map(cue => `${cue.index}\n${formatSrtTimestamp(cue.startMs)} --> ${formatSrtTimestamp(cue.endMs)}\n${cue.text}\n`)
+    .join('\n');
+  await writeFile(outputPath, content, { mode: 0o600 });
+
+  const cues: CreatorJson[] = mapped.map((cue, index) => {
+    const previous = previousCues[index];
+    const sourceText = previous && typeof previous === 'object' && !Array.isArray(previous)
+      && typeof (previous as Record<string, unknown>).sourceText === 'string'
+      ? (previous as Record<string, unknown>).sourceText as string
+      : undefined;
+    return {
+      id: cue.index,
+      start: formatSrtTimestamp(cue.startMs),
+      end: formatSrtTimestamp(cue.endMs),
+      text: cue.text,
+      ...(sourceText === undefined ? {} : { sourceText })
+    };
+  });
+  const previousRenderCues = Array.isArray(base.metadata?.renderCues) ? base.metadata.renderCues : undefined;
+  const renderCues = previousRenderCues && previousRenderCues.length === mapped.length
+    ? previousRenderCues.map((entry, index) => (
+      entry && typeof entry === 'object' && !Array.isArray(entry)
+        ? { ...(entry as Record<string, CreatorJson>), text: mapped[index]!.text }
+        : entry
+    ))
+    : undefined;
+  const { renderCues: _ignoredRenderCues, ...restMetadata } = base.metadata ?? {};
+  return {
+    ...base,
+    kind: 'target_subtitle',
+    path: outputPath,
+    metadata: {
+      ...restMetadata,
+      cueCount: cues.length,
+      cues,
+      ...(renderCues === undefined ? {} : { renderCues })
+    }
+  };
 }

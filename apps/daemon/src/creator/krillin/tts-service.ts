@@ -7,10 +7,11 @@ import type {
   PublicErrorFacts,
   RuntimeErrorCode
 } from '@opencreator/protocol';
-import { gatewayDefaultVoiceId } from '@opencreator/protocol';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { gatewayDefaultVoiceId, volcengineTtsUsesApiKey } from '@opencreator/protocol';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import type { CreatorServicesConfigStore } from '../../creator-services/config-store.js';
 import { createKrillinConfigToml } from './config-bridge.js';
 import {
@@ -97,10 +98,11 @@ export type KrillinTtsSynthesisRequest = {
 export type KrillinTtsSynthesisResult = {
   content: Buffer;
   mime: 'audio/mpeg' | 'audio/wav';
-  provider: Exclude<CreatorTtsProvider, 'edge-tts'>;
+  provider: CreatorTtsProvider;
   model: string;
   voiceId: string;
   format: 'mp3' | 'wav';
+  language?: string;
 };
 
 export type KrillinTtsService = ReturnType<typeof createKrillinTtsService>;
@@ -131,6 +133,8 @@ export function createKrillinTtsService(input: {
   ensureRuntimeReady?(): Promise<void>;
   executeUtility?: (input: ExecuteUtilityInput) => Promise<KrillinUtilityResponse>;
   executeSynthesis?: (input: ExecuteSynthesisInput) => Promise<ExecuteSynthesisResult>;
+  officialPreview?: (request: CreatorTtsPreviewRequest) => Promise<KrillinTtsSynthesisResult | undefined>;
+  officialPreviewLanguages?: (model: string) => Promise<Record<string, string[]>>;
 }) {
   const runUtility = input.executeUtility ?? (async utility => {
     return await executePackagedKrillinUtility({
@@ -159,7 +163,18 @@ export function createKrillinTtsService(input: {
       const selected = gateway.catalog?.find(candidate => candidate.modality === 'speech' && candidate.id === (model || gateway.models.speech));
       if (model && model !== gateway.models.speech && !selected) throw new KrillinTtsServiceError('VALIDATION_FAILED', 'Select an official speech model', 400);
       const defaultVoice = selected?.capabilities.includes('default_voice') ?? gateway.capabilities?.speech?.includes('default_voice');
-      return { provider: 'openai', model: selected?.id ?? gateway.models.speech ?? '', voices: (defaultVoice ? [gatewayDefaultVoiceId] : selected?.voices ?? gateway.speechVoices ?? []).map(id => ({ id, name: id === gatewayDefaultVoiceId ? 'Default voice' : id, provider: 'openai' as const, kind: 'builtin' as const })) };
+      const selectedModel = selected?.id ?? gateway.models.speech ?? '';
+      // Sample discovery must not hide voices used for ordinary speech generation.
+      let languages: Record<string, string[]> = {};
+      let previewCatalogStatus: CreatorTtsVoicesResponse['previewCatalogStatus'] = 'empty';
+      try {
+        languages = await input.officialPreviewLanguages?.(selectedModel) ?? {};
+        if (Object.values(languages).some(items => items.length > 0)) previewCatalogStatus = 'ready';
+      } catch {
+        previewCatalogStatus = 'error';
+      }
+      return { provider: 'openai', model: selectedModel, previewCatalogStatus, voices: (defaultVoice ? [gatewayDefaultVoiceId] : selected?.voices ?? gateway.speechVoices ?? []).map(id => ({ ...selected?.voiceProfiles?.[id], id, name: id === gatewayDefaultVoiceId ? 'Default voice' : id, provider: 'openai' as const, kind: 'builtin' as const,
+        previewLanguages: languages[id] ?? [] })) };
     }
     if (provider === 'edge-tts') {
       return { provider, model: '', voices: [] };
@@ -202,16 +217,76 @@ export function createKrillinTtsService(input: {
     }
     const configured = await input.configStore.read();
     const gateway = gatewayCreatorBinding(configured);
+    const wantsEdgeTts = request.provider === 'edge-tts'
+      || (request.provider === undefined && !gateway && configured.tts.provider === 'edge-tts');
+    if (wantsEdgeTts) {
+      const voiceId = request.voiceId?.trim() || 'zh-CN-XiaoxiaoNeural';
+      const format = request.format ?? 'wav';
+      const speed = request.speed ?? 1;
+      if (!Number.isFinite(speed) || speed < 0.5 || speed > 2) {
+        throw new KrillinTtsServiceError(
+          'VALIDATION_FAILED',
+          'Speech speed must be between 0.5 and 2',
+          400
+        );
+      }
+      const edgeConfig = structuredClone(configured);
+      edgeConfig.tts.provider = 'edge-tts';
+      const launcherRoot = await createLauncherRoot(input.workRoot);
+      try {
+        const textFile = join(launcherRoot, 'speech-input.txt');
+        const outputFile = join(launcherRoot, `speech-output.${format}`);
+        await writeFile(textFile, text, { mode: 0o600 });
+        const response = await executeUtility({
+          config: edgeConfig,
+          args: [
+            'speech',
+            '--provider', 'edge-tts',
+            '--voice', voiceId,
+            '--text-file', textFile,
+            '--output', outputFile,
+            '--format', format,
+            '--speed', String(speed)
+          ],
+          launcherRoot,
+          ...(request.signal === undefined ? {} : { signal: request.signal })
+        });
+        ensureSuccessfulResponse(response);
+        const resolvedOutput = response.outputs?.tts_audio?.trim()
+          ? resolveInside(launcherRoot, response.outputs.tts_audio)
+          : outputFile;
+        const content = await readFile(resolvedOutput);
+        if (content.length === 0 || content.length > MAX_OUTPUT_BYTES) {
+          throw new KrillinTtsServiceError(
+            'creator_tts_upstream_error',
+            'KrillinAI returned an invalid audio file',
+            502
+          );
+        }
+        const actualFormat = detectAudioFormat(content, format);
+        return {
+          content,
+          provider: 'edge-tts',
+          model: '',
+          voiceId,
+          format: actualFormat,
+          mime: actualFormat === 'mp3' ? 'audio/mpeg' : 'audio/wav'
+        };
+      } catch (error) {
+        if (error instanceof KrillinTtsServiceError) throw error;
+        throw new KrillinTtsServiceError(
+          'creator_tts_upstream_error',
+          'KrillinAI speech synthesis failed',
+          502,
+          publicFactsFromFailure(error, 'edge-tts')
+        );
+      } finally {
+        await rm(launcherRoot, { recursive: true, force: true });
+      }
+    }
     const selected = gateway?.catalog?.find(candidate => candidate.modality === 'speech' && candidate.id === (request.model || gateway.models.speech));
     if (gateway && request.model && request.model !== gateway.models.speech && (gateway.stageRunId || !selected)) throw new KrillinTtsServiceError('VALIDATION_FAILED', 'Select an official speech model for this task', 400);
-    const provider = gateway ? 'openai' : request.provider ?? configured.tts.provider;
-    if (provider === 'edge-tts') {
-      throw new KrillinTtsServiceError(
-        'unsupported_capability',
-        'KrillinAI speech utility does not support edge-tts',
-        409
-      );
-    }
+    const provider: Exclude<CreatorTtsProvider, 'edge-tts'> = gateway ? 'openai' : (request.provider ?? configured.tts.provider) as Exclude<CreatorTtsProvider, 'edge-tts'>;
     const prepared = prepareConfig(configured, provider, request.model);
     ensureCredentials(prepared.config, provider);
     const defaultVoice = gateway && (selected?.capabilities.includes('default_voice') ?? gateway.capabilities?.speech?.includes('default_voice'));
@@ -284,7 +359,12 @@ export function createKrillinTtsService(input: {
 
   return {
     listVoices,
-    preview(request: CreatorTtsPreviewRequest) {
+    async preview(request: CreatorTtsPreviewRequest) {
+      const stored = await input.officialPreview?.(request);
+      if (stored) return stored;
+      if (request.provider !== 'edge-tts' && gatewayCreatorBinding(await input.configStore.read())) {
+        throw new KrillinTtsServiceError('creator_tts_upstream_error', 'This voice sample is temporarily unavailable', 503);
+      }
       return synthesize({
         text: request.text?.trim() || '你好，这是当前音色的试听效果。',
         provider: request.provider,
@@ -314,10 +394,15 @@ function ensureCredentials(
   provider: Exclude<CreatorTtsProvider, 'edge-tts'>
 ): void {
   if (provider === 'volcengine') {
-    if (config.tts.volcengine.appId.trim() && config.tts.volcengine.accessToken.trim()) return;
+    const value = config.tts.volcengine;
+    if (value.accessToken.trim() && (
+      volcengineTtsUsesApiKey(value.model) || value.appId.trim()
+    )) return;
     throw new KrillinTtsServiceError(
       'creator_tts_config_missing',
-      'Configure the Volcengine TTS App ID and Access Token before generating speech',
+      volcengineTtsUsesApiKey(value.model)
+        ? 'Configure the Volcengine TTS API Key before generating speech'
+        : 'Configure the Volcengine TTS App ID and Access Token before generating speech',
       409
     );
   }
@@ -376,51 +461,10 @@ function ensureSuccessfulResponse(response: KrillinUtilityResponse): void {
 async function executeProviderSynthesis(
   input: ExecuteSynthesisInput & { timeoutMs: number }
 ): Promise<ExecuteSynthesisResult> {
-  // LOCAL-FIRST: обработку локального режима нужно выполнить ДО сборки
-  // специфичных провайдерских тел запросов (Aliyun, MiniMax, Volcengine).
-  // В локальном режиме синтез идёт на сервис, который действительно
-  // поддерживает OpenAI-совместимый /v1/audio/speech (Kokoro-FastAPI,
-  // llama.cpp c TTS-адаптером и т.п.), а НЕ на базовый LLM-инференс
-  // (LOCAL_LLM_BASE_URL — это текстовая модель, она не умеет озвучку).
-  if (/^(1|true|yes)$/i.test(process.env.OPENCREATOR_LOCAL ?? '')) {
-    return synthesizeLocal(input);
-  }
   if (input.provider === 'aliyun') return synthesizeAliyun(input);
   if (input.provider === 'minimax') return synthesizeMinimax(input);
   if (input.provider === 'volcengine') return synthesizeVolcengine(input);
   return synthesizeOpenAi(input);
-}
-
-function localTtsEndpoint(): string {
-  const base = (process.env.LOCAL_TTS_BASE_URL ?? 'http://127.0.0.1:8880/v1').trim();
-  return appendPath(base, '/audio/speech');
-}
-
-async function synthesizeLocal(
-  input: ExecuteSynthesisInput & { timeoutMs: number }
-): Promise<ExecuteSynthesisResult> {
-  // Стандартное OpenAI-совместимое тело запроса для /v1/audio/speech.
-  const body = {
-    model: process.env.LOCAL_TTS_MODEL || 'tts-1',
-    input: input.text,
-    voice: input.voiceId,
-    response_format: input.format,
-    ...(input.speed === 1 ? {} : { speed: input.speed })
-  };
-  const response = await timedFetch(localTtsEndpoint(), {
-    method: 'POST',
-    headers: {
-      authorization: 'Bearer local',
-      'content-type': 'application/json',
-      ...(input.logicalId ? { 'Idempotency-Key': input.logicalId } : {})
-    },
-    body: JSON.stringify(body)
-  }, input);
-  if (!response.ok) await throwProviderHttpError(response, input.provider);
-  return {
-    content: await readAudioResponse(response),
-    format: audioFormat(response.headers.get('content-type'), undefined, input.format)
-  };
 }
 
 async function synthesizeVolcengine(
@@ -486,8 +530,12 @@ async function synthesizeVolcengineV3(
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'X-Api-App-Id': provider.appId,
-      'X-Api-Access-Key': provider.accessToken,
+      ...(provider.appId.trim()
+        ? {
+            'X-Api-App-Id': provider.appId,
+            'X-Api-Access-Key': provider.accessToken
+          }
+        : { 'X-Api-Key': provider.accessToken }),
       'X-Api-Resource-Id': resourceId,
       'X-Api-Request-Id': crypto.randomUUID()
     },
@@ -613,25 +661,12 @@ async function synthesizeMinimax(
   return { content, format: detectAudioFormat(content, input.format) };
 }
 
-/**
- * POST a TTS payload with cancellation and a timeout in milliseconds.
- *
- * Local mode replaces the complete endpoint with LOCAL_TTS_BASE_URL or the
- * localhost speech endpoint and uses a placeholder key; the payload is unchanged.
- * Forward a valid request ID to onGatewayRequest for official requests.
- *
- * @throws {KrillinTtsServiceError} On a non-success HTTP response. Fetch,
- * serialization, and request callback errors propagate.
- */
 async function providerFetch(
   url: string,
   apiKey: string,
   body: unknown,
   input: ExecuteSynthesisInput & { timeoutMs: number }
 ): Promise<Response> {
-  // LOCAL-FIRST: локальный режим обрабатывается раньше — в
-  // executeProviderSynthesis (см. synthesizeLocal), поэтому сюда попадают
-  // только настоящие cloud-запросы.
   const response = await timedFetch(url, {
     method: 'POST',
     headers: {
@@ -799,7 +834,8 @@ async function executePackagedKrillinUtility(input: ExecuteUtilityInput & {
         env: {
           ...process.env,
           OPENCREATOR_KRILLINAI_CLI: '1',
-          KRILLINAI_RESOURCE_ROOT: resolve(input.resourceRoot)
+          KRILLINAI_RESOURCE_ROOT: resolve(input.resourceRoot),
+          KRILLINAI_OFFLINE_DEPENDENCIES: '1'
         },
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe']
@@ -807,6 +843,8 @@ async function executePackagedKrillinUtility(input: ExecuteUtilityInput & {
     );
     let stdout = '';
     let stderr = '';
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let settled = false;
     const timeout = setTimeout(() => {
       child.kill('SIGKILL');
@@ -827,18 +865,22 @@ async function executePackagedKrillinUtility(input: ExecuteUtilityInput & {
     };
     input.signal?.addEventListener('abort', abort, { once: true });
     child.stdout.on('data', chunk => {
-      stdout = appendBounded(stdout, String(chunk));
+      const value = Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk);
+      stdout = appendBounded(stdout, value);
     });
     child.stderr.on('data', chunk => {
-      stderr = appendBounded(stderr, String(chunk));
+      const value = Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk);
+      stderr = appendBounded(stderr, value);
     });
     child.once('error', error => fail(new KrillinTtsServiceError(
       'creator_tts_runtime_unavailable',
       error.message,
       503
     )));
-    child.once('exit', code => {
+    child.once('close', code => {
       if (settled) return;
+      stdout = appendBounded(stdout, stdoutDecoder.end());
+      stderr = appendBounded(stderr, stderrDecoder.end());
       const response = parseLastJsonLine(stdout);
       if (response !== undefined) {
         succeed(response);
@@ -875,14 +917,15 @@ function appendBounded(previous: string, chunk: string): string {
   return next.slice(-MAX_PROCESS_OUTPUT_BYTES);
 }
 
-function parseLastJsonLine(stdout: string): KrillinUtilityResponse | undefined {
+export function parseLastJsonLine(stdout: string): KrillinUtilityResponse | undefined {
   const lines = stdout.trim().split(/\r?\n/).reverse();
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line) as unknown;
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        return parsed as KrillinUtilityResponse;
-      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue;
+      const record = parsed as Record<string, unknown>;
+      if (record.type === 'progress' || typeof record.ok !== 'boolean') continue;
+      return record as KrillinUtilityResponse;
     } catch {
       // Progress and log lines are ignored until the final JSON response.
     }

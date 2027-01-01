@@ -5,6 +5,7 @@ import {
   app,
   dialog,
   ipcMain,
+  powerMonitor,
   type IpcMainEvent,
   type IpcMainInvokeEvent
 } from 'electron';
@@ -47,7 +48,6 @@ import type {
 
 registerPrivilegedSchemes();
 app.setName('OpenCreator');
-app.commandLine.appendSwitch('lang', 'zh-CN');
 const APP_ENTRY_AT = Date.now();
 const DEVELOPMENT =
   process.env.OPENCREATOR_DESKTOP_DEV === '1' || !app.isPackaged;
@@ -137,8 +137,6 @@ async function launchDesktop(): Promise<void> {
     ?? (development
       ? join(appRoot, '.pack', 'codex-runtime')
       : join(process.resourcesPath, 'codex-runtime'));
-  const stickmanRuntimeRoot = process.env.OPENCREATOR_STICKMAN_RUNTIME_ROOT
-    ?? join(dataDir, 'creator-runtime', 'stickman');
 
   logger.info('OpenCreator Desktop starting', {
     development,
@@ -153,13 +151,15 @@ async function launchDesktop(): Promise<void> {
     logger,
     daemonEntryPath,
     appHome: paths.root,
+    appVersion: app.getVersion(),
     dataDir,
     codexRuntimeRoot,
     creatorRuntimeRoot,
-    stickmanRuntimeRoot,
+    creatorPresetAssetsRoot: development ? undefined : join(webRoot, 'creator-presets'),
     defaultProjectRoot,
     development
   });
+  let telemetry: DesktopTelemetryController | undefined;
   windowManager = new WindowManager({
     preloadPath,
     settings,
@@ -168,17 +168,34 @@ async function launchDesktop(): Promise<void> {
     workspaceReadyTimeoutMs: parsePositiveInteger(
       process.env.OPENCREATOR_E2E_WORKSPACE_READY_TIMEOUT_MS
     ),
-    requestQuit: () => app.quit()
+    requestQuit: () => app.quit(),
+    onWindowInactive: () => telemetry?.scheduleInactiveFlush()
   });
-  const telemetry = startDesktopTelemetry({
+  telemetry = startDesktopTelemetry({
     path: join(dataDir, 'desktop-telemetry.json'),
     settings,
     logger,
     appVersion: app.getVersion(),
     isOfficialBuild: app.isPackaged && readOfficialBuildMarker(process.resourcesPath),
     isWindowActive: () => windowManager?.isActive() === true,
+    getSystemIdleTimeSeconds: () => {
+      try {
+        return typeof powerMonitor.getSystemIdleTime === 'function'
+          ? powerMonitor.getSystemIdleTime()
+          : 0;
+      } catch {
+        return 0;
+      }
+    },
+    getDaemonConnection: () => daemon.currentConnection,
     fetchImpl: fetchDesktopRequest,
     endpointOverride: process.env.OPENCREATOR_TELEMETRY_URL
+  });
+  daemon.on('connection', connection => {
+    if (connection !== null) {
+      void telemetry?.setEnabled(settings.read().telemetryEnabled);
+      void telemetry?.onDaemonConnected();
+    }
   });
   const navigate = (route: string) => {
     if (!workspaceLoaded) {
@@ -230,6 +247,11 @@ async function launchDesktop(): Promise<void> {
     bootstrapRoot,
     getConnection: () => daemon.currentConnection,
     onTransportFailure: connection => bootstrap?.reportProxyFailure(connection),
+    onRuntimeResponse: pathname => {
+      if (pathname.startsWith('/gateway/auth/') || pathname === '/gateway/account' || pathname === '/gateway/source') {
+        telemetry?.notifyAuthStateChanged();
+      }
+    },
     logger
   });
   registerIpcHandlers({
@@ -292,14 +314,14 @@ async function launchDesktop(): Promise<void> {
       settings.flush();
       protocolController.suspendRuntime();
       notifications.stop();
-      await telemetry.stop();
+      await telemetry?.flushBeforeQuit();
       await bootstrap?.stop();
       await logger.flush();
     },
     async recoverAfterInstallFailure() {
       await bootstrap?.restartRuntime();
       protocolController.resumeRuntime();
-      telemetry.resume();
+      telemetry?.resume();
       notifications.start();
     },
     beforeQuitForInstall() {
@@ -328,11 +350,13 @@ async function launchDesktop(): Promise<void> {
     notifications.stop();
     updater.dispose();
     tray.destroy();
-    void Promise.all([
-      telemetry.stop(),
-      bootstrap?.stop() ?? Promise.resolve(),
-      loginShellTask?.cancel() ?? Promise.resolve()
-    ])
+    void (async () => {
+      await telemetry?.flushBeforeQuit();
+      await Promise.all([
+        bootstrap?.stop() ?? Promise.resolve(),
+        loginShellTask?.cancel() ?? Promise.resolve()
+      ]);
+    })()
       .catch(error => {
         logger.error('Desktop shutdown failed', {
           message: error instanceof Error ? error.message : String(error)
@@ -453,7 +477,7 @@ function registerIpcHandlers(input: {
         ? {}
         : { telemetryEnabled: value.telemetryEnabled })
     });
-    if (value.telemetryEnabled === true) void input.telemetry.enable();
+    if (value.telemetryEnabled !== undefined) void input.telemetry.setEnabled(value.telemetryEnabled);
     return {
       closeBehavior: updated.closeBehavior,
       telemetryEnabled: updated.telemetryEnabled

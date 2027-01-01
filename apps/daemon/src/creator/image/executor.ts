@@ -8,6 +8,7 @@ import type {
 import { imagePromptRequiresReference } from '@opencreator/protocol';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { gatewayCreatorBinding } from '../../gateway/creator-service-source.js';
 import type { CreatorProviderRequestLedger } from '../provider-requests.js';
 import { join } from 'node:path';
@@ -150,38 +151,87 @@ export function createImageExecutor(input: {
             }
           )
             .then(async result => {
-              const image = result.contents[0];
-              if (image === undefined) {
+              if (result.contents.length === 0) {
                 throw new ImageGenerationProviderError(
                   'upstream_error',
                   'The image provider returned no images'
                 );
               }
-              const candidate = index + 1;
-              const extension = extensionForMime(image.mime);
-              const fileName = `OpenCreator-image-${candidate}.${extension}`;
-              const path = join(stage.workdir, fileName);
-              const coverRatio = stage.job.templateId === 'cover'
-                ? readCoverRatio(stage)
-                : undefined;
-              const sourcePath = coverRatio !== undefined && input.normalizeCoverImage !== undefined
-                ? join(stage.workdir, `OpenCreator-image-${candidate}-source.${extension}`)
-                : path;
-              await writeFile(sourcePath, image.content);
-              let normalized: { width: number; height: number } | undefined;
-              try {
-                if (coverRatio !== undefined && input.normalizeCoverImage !== undefined) {
-                  normalized = await input.normalizeCoverImage({
-                    sourcePath,
-                    outputPath: path,
-                    ratio: coverRatio,
-                    signal: stage.signal
-                  });
+              const batchOutputs: CreatorExecutorOutput[] = [];
+              for (const [imageIndex, image] of result.contents.entries()) {
+                const candidate = result.contents.length === 1 ? index + 1 : index * result.contents.length + imageIndex + 1;
+                const extension = extensionForMime(image.mime);
+                const fileName = result.contents.length === 1
+                  ? `OpenCreator-image-${candidate}.${extension}`
+                  : `OpenCreator-image-${index + 1}-${imageIndex + 1}.${extension}`;
+                const path = join(stage.workdir, fileName);
+                const coverRatio = stage.job.templateId === 'cover'
+                  ? readCoverRatio(stage)
+                  : undefined;
+                const sourcePath = coverRatio !== undefined && input.normalizeCoverImage !== undefined
+                  ? join(stage.workdir, `OpenCreator-image-${candidate}-source.${extension}`)
+                  : path;
+                await writeFile(sourcePath, image.content);
+                let normalized: { width: number; height: number } | undefined;
+                try {
+                  if (coverRatio !== undefined && input.normalizeCoverImage !== undefined) {
+                    normalized = await input.normalizeCoverImage({
+                      sourcePath,
+                      outputPath: path,
+                      ratio: coverRatio,
+                      signal: stage.signal
+                    });
+                  }
+                } finally {
+                  if (sourcePath !== path) await rm(sourcePath, { force: true });
                 }
-              } finally {
-                if (sourcePath !== path) await rm(sourcePath, { force: true });
+                const metadata = await validateImageFile(path);
+                batchOutputs.push({
+                  kind: outputKind,
+                  status: 'completed' as const,
+                  path,
+                  metadata: {
+                    ...metadata,
+                    provider: request.provider,
+                    model: result.model,
+                    candidate,
+                    imageSize: request.size,
+                    quality: request.quality,
+                    ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}),
+                    ...(request.resolution ? { resolution: request.resolution } : {}),
+                    ...(request.modelQuality ? { modelQuality: request.modelQuality } : {}),
+                    mimeType: image.mime,
+                    fileName,
+                    ...(referenceImage === undefined
+                      ? {}
+                      : {
+                          referenceArtifactId: referenceImage.artifactId,
+                          referenceArtifactKind: referenceImage.kind
+                        }),
+                    ...(requestContext.cover === undefined
+                      ? {}
+                      : {
+                          coverStyle: requestContext.cover.style,
+                          coverTextLanguage: requestContext.cover.language,
+                          headline: requestContext.cover.headline,
+                          subheadline: requestContext.cover.subheadline,
+                          emphasisTerms: requestContext.cover.emphasisTerms
+                        }),
+                    ...(coverRatio === undefined
+                      ? {}
+                      : {
+                          ratio: coverRatio,
+                          normalizedToRatio: normalized !== undefined,
+                          ...(normalized === undefined
+                            ? {}
+                            : {
+                                width: normalized.width,
+                                height: normalized.height
+                              })
+                        })
+                  }
+                } satisfies CreatorExecutorOutput);
               }
-              const metadata = await validateImageFile(path);
               if (ledger) ledger = input.ledger!.markSucceeded(ledger.id);
               completed += 1;
               stage.reportProgress({
@@ -192,48 +242,8 @@ export function createImageExecutor(input: {
                 failed,
                 total: request.count
               });
-              return {
-                kind: outputKind,
-                status: 'completed' as const,
-                path,
-                metadata: {
-                  ...metadata,
-                  provider: request.provider,
-                  model: result.model,
-                  candidate,
-                  imageSize: request.size,
-                  quality: request.quality,
-                  mimeType: image.mime,
-                  fileName,
-                  ...(referenceImage === undefined
-                    ? {}
-                    : {
-                        referenceArtifactId: referenceImage.artifactId,
-                        referenceArtifactKind: referenceImage.kind
-                      }),
-                  ...(requestContext.cover === undefined
-                    ? {}
-                    : {
-                        coverStyle: requestContext.cover.style,
-                        coverTextLanguage: requestContext.cover.language,
-                        headline: requestContext.cover.headline,
-                        subheadline: requestContext.cover.subheadline,
-                        emphasisTerms: requestContext.cover.emphasisTerms
-                      }),
-                  ...(coverRatio === undefined
-                    ? {}
-                    : {
-                        ratio: coverRatio,
-                        normalizedToRatio: normalized !== undefined,
-                        ...(normalized === undefined
-                          ? {}
-                          : {
-                              width: normalized.width,
-                              height: normalized.height
-                            })
-                      })
-                }
-              } satisfies CreatorExecutorOutput;
+
+              return batchOutputs;
             })
             .catch(error => {
               if (ledger && ['submitting', 'waiting_remote'].includes(ledger.status)) {
@@ -255,7 +265,7 @@ export function createImageExecutor(input: {
             })
         })
       );
-      const outputs = settled.flatMap(item => item.status === 'fulfilled' ? [item.value] : []);
+      const outputs = settled.flatMap(item => item.status === 'fulfilled' ? item.value : []);
       const failures = settled.flatMap((item, index) => item.status === 'rejected'
         ? [{
             candidate: index + 1,
@@ -271,7 +281,7 @@ export function createImageExecutor(input: {
         percent: 100,
         completed: outputs.length,
         failed: failures.length,
-        total: request.count
+        total: outputs.length + failures.length
       });
       return {
         outputs,
@@ -281,7 +291,7 @@ export function createImageExecutor(input: {
           percent: 100,
           completed: outputs.length,
           failed: failures.length,
-          total: request.count,
+          total: outputs.length + failures.length,
           failures
         }
       };
@@ -341,10 +351,12 @@ function imageRequest(
       size,
       quality,
       count: settings.candidateCount,
-      ...(gatewayCreatorBinding(config) && stage.job.templateId === 'image-generation' ? {
+      ...(stage.job.templateId === 'image-generation' ? {
         aspectRatio: readString(stage.job.state.aspectRatio) || undefined,
         resolution: readString(stage.job.state.resolution) || undefined,
-        officialQuality: readString(stage.job.state.officialQuality) || undefined
+        ...(gatewayCreatorBinding(config) ? {
+          officialQuality: readString(stage.job.state.officialQuality) || undefined
+        } : { modelQuality: readString(stage.job.state.modelQuality) || undefined })
       } : {})
     },
     ...(cover === undefined ? {} : { cover: cover.details })
@@ -551,11 +563,30 @@ function runProcess(
       signal
     );
     let stderr = '';
+    const stderrDecoder = new StringDecoder('utf8');
+    let settled = false;
     child.stderr?.on('data', chunk => {
-      stderr += String(chunk);
+      stderr += Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk);
     });
-    child.once('error', reject);
-    child.once('exit', code => {
+    child.once('error', error => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    child.once('exit', () => {
+      if (signal.aborted && !settled) {
+        settled = true;
+        reject(new CreatorExecutorError('creator_stage_canceled', 'Creator stage was canceled'));
+      }
+    });
+    child.once('close', code => {
+      if (settled) return;
+      settled = true;
+      stderr += stderrDecoder.end();
+      if (signal.aborted) {
+        reject(new CreatorExecutorError('creator_stage_canceled', 'Creator stage was canceled'));
+        return;
+      }
       if (code === 0) resolve();
       else reject(new Error(stderr.slice(-2_000) || 'Cover image normalization failed'));
     });

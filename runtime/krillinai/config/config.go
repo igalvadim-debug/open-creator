@@ -1,13 +1,13 @@
 package config
 
 import (
-	"errors"
-	"fmt"
 	"krillin-ai/log"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 	"go.uber.org/zap"
@@ -21,7 +21,7 @@ type App struct {
 	TranslateParallelNum  int      `toml:"translate_parallel_num"`
 	TranscribeMaxAttempts int      `toml:"transcribe_max_attempts"`
 	TranslateMaxAttempts  int      `toml:"translate_max_attempts"`
-	MaxSentenceLength     int      `toml:"max_sentence_length"` // 原文和译文单行上限：宽字素簇计2，其余基础字素簇计1
+	MaxSentenceLength     int      `toml:"max_sentence_length"` // 原译每行字符目标；60时验收至65，其他值为硬上限；包含空格和标点
 	EnableBlockVttBatch   bool     `toml:"enable_block_vtt_batch"`
 	VttBatchSize          int      `toml:"vtt_batch_size"`
 	TargetLanguageFirst   bool     `toml:"target_language_first"`    // 双语字幕中目标语言是否在上
@@ -36,10 +36,12 @@ type Server struct {
 }
 
 type OpenaiCompatibleConfig struct {
-	BaseUrl       string `toml:"base_url"`
-	ApiKey        string `toml:"api_key"`
-	Model         string `toml:"model"`
-	OfficialModel string `toml:"official_model"`
+	BaseUrl         string `toml:"base_url"`
+	ApiKey          string `toml:"api_key"`
+	Model           string `toml:"model"`
+	ModelName       string `toml:"model_name"`
+	OfficialModel   string `toml:"official_model"`
+	ReasoningEffort string `toml:"reasoning_effort"`
 }
 
 type LocalModelConfig struct {
@@ -66,7 +68,9 @@ type AliyunTranscribeConfig struct {
 }
 
 // VolcengineAsrConfig holds Doubao Voice / OpenSpeech console credentials.
-// AppId and AccessToken are shared with TTS; ASR sends the token as X-Api-Access-Key.
+// AccessToken carries either a newer-console API Key or an older-console
+// Access Token. An empty AppId selects the single X-Api-Key form; a non-empty
+// AppId sends the App ID plus Access Token pair.
 type VolcengineAsrConfig struct {
 	AppId       string `toml:"app_id"`
 	AccessToken string `toml:"access_token"`
@@ -121,15 +125,17 @@ type Tts struct {
 }
 
 type Dubbing struct {
-	MinSubtitleDuration float64 `toml:"min_subtitle_duration"`
-	MaxChunkSize        int     `toml:"max_chunk_size"`
-	GapTolerance        float64 `toml:"gap_tolerance"`
-	SpeedMin            float64 `toml:"speed_min"`
-	SpeedAccept         float64 `toml:"speed_accept"`
-	SpeedMax            float64 `toml:"speed_max"`
-	EnableTextRewrite   bool    `toml:"enable_text_rewrite"`
-	RewriteMaxAttempts  int     `toml:"rewrite_max_attempts"`
-	Estimator           string  `toml:"estimator"`
+	MinSubtitleDuration   float64 `toml:"min_subtitle_duration"`
+	MaxChunkSize          int     `toml:"max_chunk_size"`
+	MaxSubtitleChars      int     `toml:"max_subtitle_chars"`
+	GapTolerance          float64 `toml:"gap_tolerance"`
+	SpeedMin              float64 `toml:"speed_min"`
+	SpeedAccept           float64 `toml:"speed_accept"`
+	SpeedMax              float64 `toml:"speed_max"`
+	MaxTimingOverrunRatio float64 `toml:"max_timing_overrun_ratio"`
+	EnableTextRewrite     bool    `toml:"enable_text_rewrite"`
+	RewriteMaxAttempts    int     `toml:"rewrite_max_attempts"`
+	Estimator             string  `toml:"estimator"`
 }
 
 type Image struct {
@@ -159,7 +165,7 @@ var Conf = Config{
 		TranscribeParallelNum: 1,
 		TranscribeMaxAttempts: 3,
 		TranslateMaxAttempts:  3,
-		MaxSentenceLength:     70,
+		MaxSentenceLength:     60,
 		EnableBlockVttBatch:   false,
 		VttBatchSize:          10,
 	},
@@ -211,15 +217,17 @@ var Conf = Config{
 		},
 	},
 	Dubbing: Dubbing{
-		MinSubtitleDuration: 2.5,
-		MaxChunkSize:        5,
-		GapTolerance:        1.5,
-		SpeedMin:            0.95,
-		SpeedAccept:         1.15,
-		SpeedMax:            1.30,
-		EnableTextRewrite:   true,
-		RewriteMaxAttempts:  2,
-		Estimator:           "statistical",
+		MinSubtitleDuration:   3.0,
+		MaxChunkSize:          5,
+		MaxSubtitleChars:      70,
+		GapTolerance:          1.5,
+		SpeedMin:              0.90,
+		SpeedAccept:           1.05,
+		SpeedMax:              1.10,
+		MaxTimingOverrunRatio: 0.10,
+		EnableTextRewrite:     true,
+		RewriteMaxAttempts:    2,
+		Estimator:             "statistical",
 	},
 	Image: Image{
 		Provider: "openai-compatible",
@@ -229,6 +237,33 @@ var Conf = Config{
 	},
 }
 
+// TranscriptionConfigError identifies a missing or invalid speech recognition
+// configuration so CLI callers can classify it without regex matching.
+type TranscriptionConfigError struct {
+	Message string
+}
+
+func (e *TranscriptionConfigError) Error() string {
+	return e.Message
+}
+
+// TTSConfigError identifies a missing or invalid text-to-speech configuration.
+type TTSConfigError struct {
+	Message string
+}
+
+func (e *TTSConfigError) Error() string {
+	return e.Message
+}
+
+func transcriptionConfigError(message string) error {
+	return &TranscriptionConfigError{Message: message}
+}
+
+func ttsConfigError(message string) error {
+	return &TTSConfigError{Message: message}
+}
+
 // ValidateTranscriptionConfig checks the selected transcription provider only
 // when a workflow is about to use speech recognition.
 func ValidateTranscriptionConfig() error {
@@ -236,42 +271,42 @@ func ValidateTranscriptionConfig() error {
 	switch Conf.Transcribe.Provider {
 	case "openai":
 		if Conf.Transcribe.Openai.ApiKey == "" {
-			return errors.New("使用OpenAI转录服务需要配置 OpenAI API Key")
+			return transcriptionConfigError("使用OpenAI转录服务需要配置 OpenAI API Key")
 		}
 	case "fasterwhisper":
 		if Conf.Transcribe.Fasterwhisper.Model != "tiny" && Conf.Transcribe.Fasterwhisper.Model != "medium" && Conf.Transcribe.Fasterwhisper.Model != "large-v2" {
-			return errors.New("检测到开启了fasterwhisper，但模型选型配置不正确，请检查配置")
+			return transcriptionConfigError("检测到开启了fasterwhisper，但模型选型配置不正确，请检查配置")
 		}
 	case "whisperkit":
 		if runtime.GOOS != "darwin" {
 			log.GetLogger().Error("whisperkit只支持macos", zap.String("当前系统", runtime.GOOS))
-			return fmt.Errorf("whisperkit只支持macos")
+			return transcriptionConfigError("whisperkit只支持macos")
 		}
 		if Conf.Transcribe.Whisperkit.Model != "large-v2" {
-			return errors.New("检测到开启了whisperkit，但模型选型配置不正确，请检查配置")
+			return transcriptionConfigError("检测到开启了whisperkit，但模型选型配置不正确，请检查配置")
 		}
 	case "whispercpp":
 		if runtime.GOOS != "windows" { // 当前先仅支持Windows，模型由受控 capability catalog 提供
 			log.GetLogger().Error("whispercpp only support windows", zap.String("current os", runtime.GOOS))
-			return fmt.Errorf("whispercpp only support windows")
+			return transcriptionConfigError("whispercpp only support windows")
 		}
 		if Conf.Transcribe.Whispercpp.Model != "tiny" && Conf.Transcribe.Whispercpp.Model != "medium" && Conf.Transcribe.Whispercpp.Model != "large-v2" && Conf.Transcribe.Whispercpp.Model != "large-v3-turbo" {
-			return errors.New("检测到开启了whisper.cpp，但模型选型配置不正确，请检查配置")
+			return transcriptionConfigError("检测到开启了whisper.cpp，但模型选型配置不正确，请检查配置")
 		}
 	case "aliyun":
 		if Conf.Transcribe.Aliyun.Speech.AccessKeyId == "" || Conf.Transcribe.Aliyun.Speech.AccessKeySecret == "" || Conf.Transcribe.Aliyun.Speech.AppKey == "" {
-			return errors.New("使用阿里云语音服务需要配置相关密钥")
+			return transcriptionConfigError("使用阿里云语音服务需要配置相关密钥")
 		}
 	case "funasr":
 		if Conf.Transcribe.FunASR.BaseUrl == "" || Conf.Transcribe.FunASR.Model == "" {
-			return errors.New("使用 FunASR 需要配置 Base URL 和模型")
+			return transcriptionConfigError("使用 FunASR 需要配置 Base URL 和模型")
 		}
 	case "volcengine":
-		if Conf.Transcribe.Volcengine.AppId == "" || Conf.Transcribe.Volcengine.AccessToken == "" {
-			return errors.New("使用火山引擎语音识别需要配置 App ID 和 Access Token")
+		if Conf.Transcribe.Volcengine.AccessToken == "" {
+			return transcriptionConfigError("使用火山引擎语音识别需要配置 API Key 或 Access Token")
 		}
 	default:
-		return errors.New("不支持的转录提供商")
+		return transcriptionConfigError("不支持的转录提供商")
 	}
 
 	return nil
@@ -281,24 +316,27 @@ func ValidateTTSConfig() error {
 	switch Conf.Tts.Provider {
 	case "openai":
 		if Conf.Tts.Openai.ApiKey == "" {
-			return errors.New("使用 OpenAI 配音服务需要配置 API Key")
+			return ttsConfigError("使用 OpenAI 配音服务需要配置 API Key")
 		}
 	case "aliyun":
 		if Conf.Tts.Aliyun.ApiKey == "" {
-			return errors.New("使用阿里云百炼配音服务需要配置 API Key")
+			return ttsConfigError("使用阿里云百炼配音服务需要配置 API Key")
 		}
 	case "minimax":
 		if Conf.Tts.Minimax.ApiKey == "" {
-			return errors.New("使用 MiniMax 配音服务需要配置 API Key")
+			return ttsConfigError("使用 MiniMax 配音服务需要配置 API Key")
 		}
 	case "volcengine":
-		if Conf.Tts.Volcengine.AppId == "" || Conf.Tts.Volcengine.AccessToken == "" {
-			return errors.New("使用火山引擎配音服务需要配置 App ID 和 Access Token")
+		if Conf.Tts.Volcengine.AccessToken == "" {
+			return ttsConfigError("使用火山引擎配音服务需要配置 API Key 或 Access Token")
+		}
+		if !strings.HasPrefix(Conf.Tts.Volcengine.Cluster, "seed-") && Conf.Tts.Volcengine.AppId == "" {
+			return ttsConfigError("使用旧版火山引擎配音服务需要配置 App ID")
 		}
 	case "edge-tts":
 		return nil
 	default:
-		return errors.New("不支持的配音提供商")
+		return ttsConfigError("不支持的配音提供商")
 	}
 	return nil
 }
@@ -334,6 +372,19 @@ func CheckBaseConfig() error {
 	var err error
 	Conf.App.ParsedProxy, err = url.Parse(Conf.App.Proxy)
 	return err
+}
+
+// ProxyForBaseURL keeps local API gateways reachable when a network proxy is configured.
+func ProxyForBaseURL(baseURL, proxy string) string {
+	endpoint, err := url.Parse(baseURL)
+	if err == nil {
+		host := endpoint.Hostname()
+		ip := net.ParseIP(host)
+		if strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
+			return ""
+		}
+	}
+	return proxy
 }
 
 // SaveConfig 保存配置到文件

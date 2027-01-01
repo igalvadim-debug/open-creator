@@ -11,7 +11,8 @@ import {
   isStreamingRuntimeUploadRequest,
   isRuntimeRequestUrl,
   readBoundedRequestBody,
-  runtimeProxyErrorDetails
+  runtimeProxyErrorDetails,
+  runtimeRequestBodyLimit
 } from './runtime-proxy.js';
 
 export function registerPrivilegedSchemes(): void {
@@ -40,6 +41,7 @@ export async function installProtocolHandler(input: {
   bootstrapRoot: string;
   getConnection(): DaemonConnection | undefined;
   onTransportFailure?(connection: DaemonConnection): void;
+  onRuntimeResponse?(pathname: string, status: number): void;
   logger: DesktopLogger;
 }): Promise<ProtocolHandlerController> {
   let runtimeSuspended = false;
@@ -59,7 +61,9 @@ export async function installProtocolHandler(input: {
         input.logger,
         AbortSignal.any([request.signal, controller.signal]),
         () => activeRequests.delete(controller),
-        input.onTransportFailure
+        () => controller.abort(),
+        input.onTransportFailure,
+        input.onRuntimeResponse
       );
     }
     if (url.hostname === 'app') {
@@ -89,7 +93,9 @@ async function proxyRuntimeRequest(
   logger: DesktopLogger,
   signal: AbortSignal,
   onComplete: () => void,
-  onTransportFailure?: (connection: DaemonConnection) => void
+  abortUpstream: () => void,
+  onTransportFailure?: (connection: DaemonConnection) => void,
+  onRuntimeResponse?: (pathname: string, status: number) => void
 ): Promise<Response> {
   if (connection === undefined) {
     onComplete();
@@ -113,7 +119,7 @@ async function proxyRuntimeRequest(
       ? undefined
       : streamsUpload
         ? request.body ?? undefined
-        : await readBoundedRequestBody(request);
+        : await readBoundedRequestBody(request, runtimeRequestBodyLimit(target, request));
     const upstreamRequest: RequestInit & { duplex?: 'half' } = {
       method: request.method,
       headers,
@@ -125,12 +131,14 @@ async function proxyRuntimeRequest(
     phase = 'fetch';
     signal.throwIfAborted();
     const upstream = await fetchDesktopRequest(target.toString(), upstreamRequest);
+    onRuntimeResponse?.(target.pathname, upstream.status);
     return relayRuntimeResponse(upstream, logger, signal, onComplete, {
       method: request.method,
       path: url.pathname,
       daemonPort,
       startedAt,
       connection,
+      abortUpstream,
       onTransportFailure
     });
   } catch (error) {
@@ -165,6 +173,7 @@ function relayRuntimeResponse(
     daemonPort: string;
     startedAt: number;
     connection: DaemonConnection;
+    abortUpstream(): void;
     onTransportFailure?: (connection: DaemonConnection) => void;
   }
 ): Response {
@@ -227,6 +236,8 @@ function relayRuntimeResponse(
       }
     },
     async cancel(reason) {
+      // Cancelling Chromium's response reader alone leaves its SSE connection open.
+      context.abortUpstream();
       const cancellation = reader.cancel(reason);
       release();
       await cancellation.catch(() => undefined);
@@ -290,7 +301,7 @@ export async function staticResponse(
       'Content-Security-Policy',
       [
         "default-src 'self'",
-        "script-src 'self'",
+        "script-src 'self' 'wasm-unsafe-eval'",
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: blob: https://i.ytimg.com",
         "font-src 'self' data:",

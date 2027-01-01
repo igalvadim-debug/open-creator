@@ -351,8 +351,8 @@ func youtubeSubtitleCommandArgs(track youtubeSubtitleTrack, outputPattern string
 }
 
 func appendYouTubeAccessArgs(cmdArgs []string) []string {
-	if config.Conf.App.Proxy != "" {
-		cmdArgs = append(cmdArgs, "--proxy", config.Conf.App.Proxy)
+	if proxy := strings.TrimSpace(config.Conf.App.Proxy); proxy != "" {
+		cmdArgs = append(cmdArgs, "--proxy", proxy)
 	}
 	return appendCookiesArgs(cmdArgs, youtubeCookiesPath)
 }
@@ -600,7 +600,7 @@ func (s *YouTubeSubtitleService) processYouTubeSubtitle(ctx context.Context, req
 	}
 
 	// 4. 批量翻译生成目标语言SRT（40%-90%进度）
-	srtBlocks, err = s.translator.BatchTranslateSrtBlocks(ctx, srtBlocks, req.OriginLanguage, req.TargetLanguage, req.TaskPtr, vttWords)
+	srtBlocks, err = s.translator.withTranslationRecovery(req.TaskBasePath, req.TaskPtr).BatchTranslateSrtBlocks(ctx, srtBlocks, req.OriginLanguage, req.TargetLanguage, req.TaskPtr, vttWords)
 	if err != nil {
 		return "", fmt.Errorf("failed to batch translate: %w", err)
 	}
@@ -622,6 +622,9 @@ func (s *YouTubeSubtitleService) processYouTubeSubtitle(ctx context.Context, req
 	err = s.writeTargetLanguageSrtFile(srtBlocks, targetSrtFile)
 	if err != nil {
 		return "", fmt.Errorf("failed to write target language SRT: %w", err)
+	}
+	if alignErr := WriteSubtitleAlignmentManifestFromBlocks(req.TaskBasePath, targetSrtFile, req.OriginLanguage, req.TargetLanguage, "", srtBlocks); alignErr != nil {
+		log.GetLogger().Warn("write dubbing_alignment.json failed", zap.Error(alignErr))
 	}
 	log.GetLogger().Info("生成目标语言SRT完成", zap.String("文件", targetSrtFile))
 
@@ -660,6 +663,9 @@ func (s *YouTubeSubtitleService) processYouTubeSubtitle(ctx context.Context, req
 
 	// 8. 生成纯文本文件到output目录
 	if err := s.writeYouTubeSubtitleTextFiles(srtBlocks, req); err != nil {
+		return "", err
+	}
+	if err := ReportSubtitleLengthFallbacks(originSrtFile, targetSrtFile, bilingualSrtFile, shortSrtFile); err != nil {
 		return "", err
 	}
 
@@ -703,8 +709,8 @@ func (s *YouTubeSubtitleService) ExtractWordsFromVtt(vttFile string) ([]VttWord,
 
 	// 用于跟踪已处理的单词，避免重复
 	processedWords := make(map[string]bool)
-	// 用于跟踪单词文本，避免同一个单词重复添加
-	seenWordTexts := make(map[string]bool)
+	// 单词行只有在时间相接的滚动字幕中才去重，不能吞掉后续真实复现。
+	seenWordEnds := make(map[string]float64)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -758,8 +764,8 @@ func (s *YouTubeSubtitleService) ExtractWordsFromVtt(vttFile string) ([]VttWord,
 					if !processedWords[wordKey] {
 						words = append(words, word)
 						processedWords[wordKey] = true
-						// 同时记录这个单词文本已经被处理过
-						seenWordTexts[strings.ToLower(word.Text)] = true
+						end, _ := s.parseVttTime(word.End)
+						seenWordEnds[strings.ToLower(word.Text)] = end
 						log.GetLogger().Debug("添加带时间戳的单词",
 							zap.String("文本", word.Text),
 							zap.String("开始", word.Start),
@@ -778,9 +784,13 @@ func (s *YouTubeSubtitleService) ExtractWordsFromVtt(vttFile string) ([]VttWord,
 
 				// 检查是否为有效的单个单词
 				if s.isValidSingleWord(trimmedLine) {
-					// 检查这个单词文本是否已经被处理过（忽略大小写）
+					// YouTube 滚动字幕常以 10ms 的过渡块重复上一行。
+					// 被跳过的延续行仍推进结束时间，后续离开的同词则保留。
 					wordTextLower := strings.ToLower(trimmedLine)
-					if seenWordTexts[wordTextLower] {
+					start, _ := s.parseVttTime(blockStartTime)
+					end, _ := s.parseVttTime(blockEndTime)
+					if previousEnd, seen := seenWordEnds[wordTextLower]; seen && start <= previousEnd+0.010001 {
+						seenWordEnds[wordTextLower] = math.Max(previousEnd, end)
 						log.GetLogger().Debug("跳过重复单词",
 							zap.String("文本", trimmedLine),
 							zap.String("时间", blockStartTime+" -> "+blockEndTime))
@@ -805,7 +815,7 @@ func (s *YouTubeSubtitleService) ExtractWordsFromVtt(vttFile string) ([]VttWord,
 						}
 						words = append(words, word)
 						processedWords[wordKey] = true
-						seenWordTexts[wordTextLower] = true
+						seenWordEnds[wordTextLower] = end
 						log.GetLogger().Debug("添加单个单词",
 							zap.String("文本", trimmedLine),
 							zap.String("开始", blockStartTime),
@@ -1113,7 +1123,7 @@ func (s *YouTubeSubtitleService) writeVttWordsToSrt(vttWords []VttWord, srtFile 
 	if err != nil {
 		return err
 	}
-	blocks, err = s.translator.BatchTranslateSrtBlocks(context.Background(), blocks, req.OriginLanguage, req.TargetLanguage, req.TaskPtr, vttWords)
+	blocks, err = s.translator.withTranslationRecovery(req.TaskBasePath, req.TaskPtr).BatchTranslateSrtBlocks(context.Background(), blocks, req.OriginLanguage, req.TargetLanguage, req.TaskPtr, vttWords)
 	if err != nil {
 		return err
 	}
@@ -1159,29 +1169,26 @@ func (s *YouTubeSubtitleService) groupWordsIntoSentences(words []VttWord) []Sent
 		return nil
 	}
 
-	fmt.Printf("\n========== 开始句子分组 ==========\n")
-	fmt.Printf("总单词数: %d\n", len(words))
-	fmt.Printf("最大句子长度: %d 字符\n\n", config.Conf.App.MaxSentenceLength)
+	log.GetLogger().Debug("开始句子分组",
+		zap.Int("总单词数", len(words)),
+		zap.Int("最大句子长度", config.Conf.App.MaxSentenceLength))
 
 	// 第一步：按整句标点符号分割（句号、问号、感叹号）
 	primarySentences := s.splitByPrimarySentencePunctuation(words)
-	fmt.Printf("=== 第一步：按句号/问号/感叹号分割 ===\n")
-	fmt.Printf("结果: %d 个句子\n\n", len(primarySentences))
 
 	log.GetLogger().Info("第一步：按句号/问号/感叹号分割完成",
 		zap.Int("总单词数", len(words)),
 		zap.Int("句子数", len(primarySentences)))
 
 	// 第二步：对超长的句子按逗号、分号等进行二次分割
-	fmt.Printf("=== 第二步：检查超长句子并按逗号/分号分割 ===\n")
 	var secondarySentences []Sentence
 	superLongCount := 0
 	for _, sentence := range primarySentences {
 		sentenceChars := util.CountEffectiveChars(sentence.Text)
 		if sentenceChars > config.Conf.App.MaxSentenceLength {
 			superLongCount++
-			fmt.Printf("发现超长句子 #%d: %d 字符\n", superLongCount, sentenceChars)
 			log.GetLogger().Info("检测到超长句子，尝试按逗号分割",
+				zap.Int("超长句子序号", superLongCount),
 				zap.String("句子预览", sentence.Text[:min(len(sentence.Text), 80)]+"..."),
 				zap.Int("字符数", sentenceChars))
 			// 超长句子，按逗号等进行二次分割
@@ -1192,9 +1199,8 @@ func (s *YouTubeSubtitleService) groupWordsIntoSentences(words []VttWord) []Sent
 			secondarySentences = append(secondarySentences, sentence)
 		}
 	}
-	fmt.Printf("共处理 %d 个超长句子\n", superLongCount)
-	fmt.Printf("结果: %d 个句子\n\n", len(secondarySentences))
 	log.GetLogger().Info("第二步：按逗号/分号分割完成",
+		zap.Int("超长句子数", superLongCount),
 		zap.Int("句子数", len(secondarySentences)))
 
 	// 第三步：对仍然超长的句子，使用LLM递归拆分（并发处理）
@@ -1210,13 +1216,10 @@ func (s *YouTubeSubtitleService) groupWordsIntoSentences(words []VttWord) []Sent
 	}
 
 	if len(needLLMSplit) > 0 {
-		fmt.Printf("\n=== 第三步：LLM递归拆分 ===\n")
-		fmt.Printf("检测到 %d 个超长句子需要LLM拆分（总共 %d 句）\n", len(needLLMSplit), len(secondarySentences))
-		fmt.Printf("并发限制：3个goroutine\n\n")
-
 		log.GetLogger().Info("检测到需要LLM拆分的超长句子",
 			zap.Int("超长句子数", len(needLLMSplit)),
-			zap.Int("总句子数", len(secondarySentences)))
+			zap.Int("总句子数", len(secondarySentences)),
+			zap.Int("并发限制", 3))
 
 		// 使用并发处理LLM拆分
 		type llmResult struct {
@@ -1248,11 +1251,14 @@ func (s *YouTubeSubtitleService) groupWordsIntoSentences(words []VttWord) []Sent
 		for i := 0; i < len(needLLMSplit); i++ {
 			result := <-resultChan
 			llmResults[result.index] = result.sentences
-			fmt.Printf("进度: %d/%d - 句子#%d 拆分完成，得到 %d 个子句\n",
-				i+1, len(needLLMSplit), result.index, len(result.sentences))
+			log.GetLogger().Debug("LLM递归拆分进度",
+				zap.Int("已完成", i+1),
+				zap.Int("总数", len(needLLMSplit)),
+				zap.Int("句子索引", result.index),
+				zap.Int("子句数", len(result.sentences)))
 		}
 		close(resultChan)
-		fmt.Printf("\n所有LLM拆分任务完成！\n\n")
+		log.GetLogger().Debug("所有LLM拆分任务完成")
 
 		// 按顺序合并结果
 		for i, sentence := range secondarySentences {
@@ -1266,17 +1272,12 @@ func (s *YouTubeSubtitleService) groupWordsIntoSentences(words []VttWord) []Sent
 		llmSplitSentences = secondarySentences
 	}
 
-	fmt.Printf("=== LLM拆分统计 ===\n")
-	fmt.Printf("拆分前: %d 句\n", len(secondarySentences))
-	fmt.Printf("拆分后: %d 句\n\n", len(llmSplitSentences))
-
 	log.GetLogger().Info("第三步：LLM递归拆分完成",
+		zap.Int("拆分前句子数", len(secondarySentences)),
 		zap.Int("句子数", len(llmSplitSentences)))
 
 	// 第四步：清理单独的标点符号和过短的句子
 	finalSentences := s.cleanupPunctuationOnlySentences(llmSplitSentences)
-	fmt.Printf("=== 第四步：清理标点符号句子 ===\n")
-	fmt.Printf("结果: %d 个句子\n\n", len(finalSentences))
 
 	log.GetLogger().Info("第四步：清理标点符号句子完成",
 		zap.Int("最终句子数", len(finalSentences)))
@@ -1299,19 +1300,12 @@ func (s *YouTubeSubtitleService) groupWordsIntoSentences(words []VttWord) []Sent
 		avgChars = avgChars / len(finalSentences)
 	}
 
-	fmt.Printf("========== 句子分组完成 ==========\n")
-	fmt.Printf("总单词数: %d\n", len(words))
-	fmt.Printf("最终句子数: %d\n", len(finalSentences))
-	fmt.Printf("最长句子: %d 字符\n", maxChars)
-	fmt.Printf("平均长度: %d 字符\n", avgChars)
-	fmt.Printf("短句(<3词): %d 个\n", shortSentences)
-	fmt.Printf("================================\n\n")
-
 	log.GetLogger().Info("句子分组完成",
 		zap.Int("总单词数", len(words)),
 		zap.Int("最终句子数", len(finalSentences)),
 		zap.Int("最长句子字符数", maxChars),
-		zap.Int("平均句子字符数", avgChars))
+		zap.Int("平均句子字符数", avgChars),
+		zap.Int("短句数", shortSentences))
 
 	return finalSentences
 }
@@ -3377,7 +3371,7 @@ func (s *YouTubeSubtitleService) ProcessBlockLevelVtt(ctx context.Context, req *
 	}
 
 	// 4. 批量翻译（40%-90%的进度在BatchTranslateSrtBlocks内部更新）
-	srtBlocks, err = s.translator.BatchTranslateSrtBlocks(ctx, srtBlocks, req.OriginLanguage, req.TargetLanguage, req.TaskPtr)
+	srtBlocks, err = s.translator.withTranslationRecovery(req.TaskBasePath, req.TaskPtr).BatchTranslateSrtBlocks(ctx, srtBlocks, req.OriginLanguage, req.TargetLanguage, req.TaskPtr)
 	if err != nil {
 		return "", fmt.Errorf("批量翻译失败: %w", err)
 	}
@@ -3400,6 +3394,12 @@ func (s *YouTubeSubtitleService) ProcessBlockLevelVtt(ctx context.Context, req *
 	if err != nil {
 		return "", fmt.Errorf("写入目标语言SRT失败: %w", err)
 	}
+	for i := range srtBlocks {
+		srtBlocks[i].TimingEstimated = true
+	}
+	if alignErr := WriteSubtitleAlignmentManifestFromBlocks(req.TaskBasePath, targetSrtFile, req.OriginLanguage, req.TargetLanguage, "interpolated", srtBlocks); alignErr != nil {
+		log.GetLogger().Warn("write dubbing_alignment.json failed", zap.Error(alignErr))
+	}
 	log.GetLogger().Info("生成目标语言SRT完成", zap.String("targetSrtFile", targetSrtFile))
 
 	// 更新进度：目标语言SRT生成完成
@@ -3419,6 +3419,9 @@ func (s *YouTubeSubtitleService) ProcessBlockLevelVtt(ctx context.Context, req *
 		return "", err
 	}
 	if err := s.writeYouTubeSubtitleTextFiles(srtBlocks, req); err != nil {
+		return "", err
+	}
+	if err := ReportSubtitleLengthFallbacks(originSrtFile, targetSrtFile, bilingualSrtFile, shortSrtFile); err != nil {
 		return "", err
 	}
 
@@ -3446,8 +3449,8 @@ func (s *YouTubeSubtitleService) validateYouTubeSubtitleBlocks(blocks []*util.Sr
 		if err != nil || start < 0 || end <= start {
 			return fmt.Errorf("%w: 字幕质量检查失败: 第%d条时间区间无效", ErrYouTubeCaptionInvalid, index+1)
 		}
-		if translated && (!hasSubtitleContent(block.TargetLanguageSentence) || hasSubtitleLineBreak(block.TargetLanguageSentence) || hasSubtitleLineBreak(block.OriginLanguageSentence) || subtitleTargetLength(block.TargetLanguageSentence) > subtitleTargetLimit() || subtitleTargetLength(block.OriginLanguageSentence) > subtitleTargetLimit()) {
-			return fmt.Errorf("字幕质量检查失败: 第%d条原文或译文缺少内容、包含换行或超过单行长度上限%d", index+1, subtitleTargetLimit())
+		if translated && (!hasSubtitleContent(block.TargetLanguageSentence) || hasSubtitleLineBreak(block.TargetLanguageSentence) || hasSubtitleLineBreak(block.OriginLanguageSentence)) {
+			return fmt.Errorf("字幕质量检查失败: 第%d条原文或译文缺少内容或包含换行", index+1)
 		}
 	}
 	return nil

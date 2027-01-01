@@ -1,4 +1,8 @@
-import { z } from 'zod';
+import { z } from 'zod/v3';
+import {
+  requestTextChatCompletion,
+  TextChatCompletionError
+} from '../../creator-services/chat-completion.js';
 
 const candidateSchema = z.object({
   id: z.string().min(1),
@@ -33,19 +37,13 @@ export function parseClipCandidates(value: unknown, duration: number): ClipCandi
   return sorted;
 }
 
-/**
- * Request clip candidates and return them in start-time order, filtered by
- * inclusive duration limits and truncated to count. All times are in seconds.
- * Local mode overrides baseUrl with LOCAL_LLM_BASE_URL or its localhost default.
- *
- * @throws On HTTP failure, missing content, invalid JSON/schema, invalid or
- * overlapping ranges, duplicate IDs, or no remaining candidates. Fetch and
- * response decoding errors propagate.
- */
 export async function analyzeClips(input: {
   baseUrl: string;
   apiKey: string;
   model: string;
+  modelNames?: string[];
+  proxy?: string;
+  signal?: AbortSignal;
   transcript: string;
   duration: number;
   focus: 'balanced' | 'viral' | 'knowledge';
@@ -55,25 +53,31 @@ export async function analyzeClips(input: {
   genre?: ClipGenre;
   fetchImpl?: typeof fetch;
 }): Promise<ClipCandidate[]> {
-  // LOCAL-FIRST: OPENCREATOR_LOCAL=1 -> локальный llama-server :8484 вместо cloud.
-  const localMode = /^(1|true|yes)$/i.test(process.env.OPENCREATOR_LOCAL ?? '');
-  const base = localMode ? (process.env.LOCAL_LLM_BASE_URL ?? 'http://127.0.0.1:8484/v1')
-    : `${input.baseUrl.replace(/\/$/, '') || 'https://api.openai.com/v1'}`;
-  const response = await (input.fetchImpl ?? fetch)(`${base}/chat/completions`, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${input.apiKey}`, 'content-type': 'application/json' },
-    body: JSON.stringify({
+  let result;
+  try {
+    result = await requestTextChatCompletion({
+      baseUrl: input.baseUrl,
+      apiKey: input.apiKey,
       model: input.model,
-      response_format: { type: 'json_object' },
+      modelNames: input.modelNames,
+      responseFormat: { type: 'json_object' },
       messages: [{
         role: 'user',
         content: buildClipAnalysisPrompt(input)
-      }]
-    })
-  });
-  if (!response.ok) throw new Error(`clip_analyzer_failed: HTTP ${response.status}`);
-  const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-  const content = payload.choices?.[0]?.message?.content;
+      }],
+      proxy: input.proxy,
+      signal: input.signal ?? new AbortController().signal,
+      maxResponseBytes: 2 * 1024 * 1024,
+      fetchImpl: input.fetchImpl,
+      errorLabel: 'Clip analysis'
+    });
+  } catch (error) {
+    if (error instanceof TextChatCompletionError) {
+      throw new Error(`clip_analyzer_failed: HTTP ${error.status}`);
+    }
+    throw error;
+  }
+  const content = result.content;
   if (!content) throw new Error('clip_analyzer_invalid_response');
   const parsed = parseClipCandidates(JSON.parse(content), input.duration)
     .filter(candidate => {
