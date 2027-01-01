@@ -5,8 +5,8 @@ name: Sync upstream OpenCreator
 # Request — изменения попадают в main только после ревью и зелёного CI.
 
 on:
-  schedule:
-    - cron: '0 11 * * *'  # daily ~7am ET
+  check_run: :
+
   workflow_dispatch:
 
 permissions:
